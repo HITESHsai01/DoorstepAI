@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, setOpsApiKey } from '../api';
+import { api, clearOpsKey, setOpsKey } from '../api';
 
 interface Props {
   onSelectAwb: (awb: string) => void;
@@ -40,6 +40,7 @@ export default function OpsConsole({ onSelectAwb }: Props) {
     } catch (e: any) {
       if (requestId !== requestIdRef.current) return;
       if (e?.status === 401) {
+        clearOpsKey();
         setAuthRequired(true);
       }
       setError(e.message || 'Failed to reach backend');
@@ -70,7 +71,7 @@ export default function OpsConsole({ onSelectAwb }: Props) {
 
   const handleSaveOpsKey = (e: React.FormEvent) => {
     e.preventDefault();
-    setOpsApiKey(opsKeyInput);
+    setOpsKey(opsKeyInput);
     setOpsKeyInput('');
     setAuthRequired(false);
     setError('');

@@ -5,7 +5,7 @@ export interface ApiError extends Error {
   status?: number;
 }
 
-export function getOpsApiKey(): string {
+export function getOpsKey(): string {
   try {
     return window.sessionStorage.getItem(OPS_KEY_STORAGE) || '';
   } catch {
@@ -13,7 +13,7 @@ export function getOpsApiKey(): string {
   }
 }
 
-export function setOpsApiKey(key: string): void {
+export function setOpsKey(key: string): void {
   try {
     const trimmed = key.trim();
     if (trimmed) {
@@ -26,12 +26,20 @@ export function setOpsApiKey(key: string): void {
   }
 }
 
+export function clearOpsKey(): void {
+  try {
+    window.sessionStorage.removeItem(OPS_KEY_STORAGE);
+  } catch {
+    // Ignore storage access errors in restricted environments
+  }
+}
+
 function chatTokenHeaders(chatToken?: string | null): Record<string, string> {
   return chatToken ? { 'X-Chat-Token': chatToken } : {};
 }
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
-  const opsKey = path.startsWith('/api/ops') ? getOpsApiKey() : '';
+  const opsKey = path.startsWith('/api/ops/') ? getOpsKey() : '';
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
     headers: {

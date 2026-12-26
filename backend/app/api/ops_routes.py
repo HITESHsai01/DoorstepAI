@@ -22,10 +22,13 @@ def require_ops_auth(x_ops_key: Optional[str] = Header(default=None, alias="X-Op
             raise HTTPException(status_code=401, detail="Invalid or missing X-Ops-Key header.")
         return
 
-    if settings.app_env.lower() in ("development", "local", "test") or settings.allow_open_ops_demo:
+    if settings.app_env.lower() == "development" or settings.allow_unauthenticated_ops:
         return
 
-    raise HTTPException(status_code=503, detail="OPS_API_KEY is required outside local/demo mode.")
+    raise HTTPException(
+        status_code=503,
+        detail="Operations API is misconfigured: OPS_API_KEY is required.",
+    )
 
 
 router = APIRouter(prefix="/api/ops", tags=["ops"], dependencies=[Depends(require_ops_auth)])

@@ -2,7 +2,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     app_env: str = "development"
-    allow_open_ops_demo: bool = False
+    allow_unauthenticated_ops: bool = False
     database_url: str = "sqlite:///./doorstep.db"
     enable_eval_hooks: bool = True
 

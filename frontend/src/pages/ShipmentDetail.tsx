@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, setOpsApiKey } from '../api';
+import { api, clearOpsKey, setOpsKey } from '../api';
 
 interface Props {
   awb: string;
@@ -28,6 +28,7 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
     } catch (e: any) {
       if (requestId !== requestIdRef.current) return;
       if (e?.status === 401) {
+        clearOpsKey();
         setAuthRequired(true);
       }
       setPollError(e.message || `Failed to load shipment ${awb}`);
@@ -58,7 +59,7 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
 
   const handleSaveOpsKey = (e: React.FormEvent) => {
     e.preventDefault();
-    setOpsApiKey(opsKeyInput);
+    setOpsKey(opsKeyInput);
     setOpsKeyInput('');
     setAuthRequired(false);
     setPollError('');
@@ -121,7 +122,10 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
       else await api.takeover(conversation.id);
       await load();
     } catch (err: any) {
-      if (err?.status === 401) setAuthRequired(true);
+      if (err?.status === 401) {
+        clearOpsKey();
+        setAuthRequired(true);
+      }
       setActionError(err.message || 'Failed to update conversation mode');
     }
   };
@@ -138,7 +142,10 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
       setReplyText((current) => (current === rawDraft ? '' : current));
       await load();
     } catch (err: any) {
-      if (err?.status === 401) setAuthRequired(true);
+      if (err?.status === 401) {
+        clearOpsKey();
+        setAuthRequired(true);
+      }
       setActionError(err.message || 'Failed to send manual reply');
     } finally {
       setReplySending(false);
@@ -152,7 +159,10 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
       setVoiceResult(res);
       await load();
     } catch (err: any) {
-      if (err?.status === 401) setAuthRequired(true);
+      if (err?.status === 401) {
+        clearOpsKey();
+        setAuthRequired(true);
+      }
       setActionError(err.message || 'Failed to trigger voice fallback');
     }
   };

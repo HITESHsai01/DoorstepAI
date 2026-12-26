@@ -467,10 +467,15 @@ async def handle_customer_turn(
 
 
 async def _execute_opt_out(db: Session, conv: Conversation, shipment: Shipment, vault_map: dict, tms_client: Optional[TmsClient]) -> dict:
-    client = tms_client or get_tms_client()
-    await execute_tms_write(
-        db, client, awb=shipment.awb, ndr_id=shipment.ndr_id, action_type="opt_out", payload={}, conversation_id=conv.id
-    )
+    remote_error: Optional[str] = None
+    try:
+        client = tms_client or get_tms_client()
+        await execute_tms_write(
+            db, client, awb=shipment.awb, ndr_id=shipment.ndr_id, action_type="opt_out", payload={}, conversation_id=conv.id
+        )
+    except Exception as exc:
+        remote_error = str(exc)
+
     reply = OPT_OUT_REPLIES.get(conv.language, OPT_OUT_REPLIES["en"])
     # Send final opt-out confirmation BEFORE locking shipment.opt_out = True
     sent = _save_bot_message(db, conv, shipment, reply, vault_map)
@@ -479,6 +484,8 @@ async def _execute_opt_out(db: Session, conv: Conversation, shipment: Shipment, 
     conv.state = "OPTED_OUT"
     conv.final_action = "opt_out"
     conv.resolved_at = utc_now()
+    if remote_error is not None:
+        log_timeline(db, shipment.awb, "opt_out_remote_failed", {"error": remote_error}, conv.id)
     log_timeline(db, shipment.awb, "opt_out", {}, conv.id)
     db.commit()
     return {"messages": [{"text": sent}]}

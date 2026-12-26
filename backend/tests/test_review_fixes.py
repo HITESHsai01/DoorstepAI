@@ -462,7 +462,7 @@ def test_chat_token_ownership_and_fail_closed_in_production(monkeypatch):
 
         # Production fail-closed check when keys are unset
         monkeypatch.setattr(settings, "app_env", "production")
-        monkeypatch.setattr(settings, "allow_open_ops_demo", False)
+        monkeypatch.setattr(settings, "allow_unauthenticated_ops", False)
         monkeypatch.setattr(settings, "ops_api_key", "")
         monkeypatch.setattr(settings, "chat_api_key", "")
         assert client.get("/api/ops/kpis").status_code == 503
@@ -629,19 +629,99 @@ def test_draft_date_reused_from_payload_after_confirmation_prompt(monkeypatch):
 def test_require_ops_auth_fail_closed_and_demo_override(monkeypatch):
     monkeypatch.setattr(settings, "ops_api_key", "")
     monkeypatch.setattr(settings, "app_env", "production")
-    monkeypatch.setattr(settings, "allow_open_ops_demo", False)
+    monkeypatch.setattr(settings, "allow_unauthenticated_ops", False)
 
     with pytest.raises(HTTPException) as exc_info:
         require_ops_auth(x_ops_key=None)
     assert exc_info.value.status_code == 503
-    assert exc_info.value.detail == "OPS_API_KEY is required outside local/demo mode."
+    assert exc_info.value.detail == "Operations API is misconfigured: OPS_API_KEY is required."
 
-    # Explicitly allowing open demo overrides fail-closed check
-    monkeypatch.setattr(settings, "allow_open_ops_demo", True)
+    # Explicitly allowing unauthenticated ops overrides fail-closed check
+    monkeypatch.setattr(settings, "allow_unauthenticated_ops", True)
     require_ops_auth(x_ops_key=None)
 
-    # Local/development/test environments allow unset ops_api_key even when allow_open_ops_demo is False
-    monkeypatch.setattr(settings, "allow_open_ops_demo", False)
-    for env_name in ("development", "local", "test"):
-        monkeypatch.setattr(settings, "app_env", env_name)
+    # Only development allows unset ops_api_key when allow_unauthenticated_ops is False
+    monkeypatch.setattr(settings, "allow_unauthenticated_ops", False)
+    monkeypatch.setattr(settings, "app_env", "development")
+    require_ops_auth(x_ops_key=None)
+
+    monkeypatch.setattr(settings, "app_env", "staging")
+    with pytest.raises(HTTPException) as exc_staging:
         require_ops_auth(x_ops_key=None)
+    assert exc_staging.value.status_code == 503
+
+
+def test_opt_out_persists_locally_even_when_tms_write_fails(monkeypatch):
+    from app.api.ops_routes import OpsReplyRequest, ops_manual_reply, ops_trigger_voice
+    from app.models import TimelineEvent, WriteOutbox
+
+    monkeypatch.setenv("EVAL_OFFLINE", "1")
+    Session = _make_db_factory()
+    db = Session()
+
+    def failing_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/ndr":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "ndr_id": "NDR-FAIL-OPT",
+                            "awb": "DLV-FAIL-OPT",
+                            "brand": "boAt",
+                            "reason_code": "CUSTOMER_NOT_REACHABLE",
+                            "cod_amount": 799,
+                            "customer": {"name": "Riya", "phone": "9876543210", "preferred_language": "en"},
+                            "address": {"line1": "12 MG Road", "city": "Mumbai", "pincode": "400013"},
+                        }
+                    ]
+                },
+            )
+        if request.method == "POST" and request.url.path == "/v1/shipments/DLV-FAIL-OPT/opt-out":
+            return httpx.Response(400, json={"error": "upstream opt-out failure"})
+        return httpx.Response(404)
+
+    client = TmsClient(
+        api_key="eval_key",
+        base_url="https://mock.tms",
+        base_backoff=0.01,
+        transport=httpx.MockTransport(failing_handler),
+    )
+
+    start = asyncio.run(start_conversation(db, awb="DLV-FAIL-OPT", tms_client=client))
+    conv_id = start["conversation_id"]
+
+    # Even during human takeover + failing TMS /opt-out, STOP must still persist local opt-out
+    asyncio.run(takeover_conversation(conv_id, TakeoverRequest(agent_name="Ops1"), db))
+    res = asyncio.run(handle_customer_turn(db, conversation_id=conv_id, text="STOP", tms_client=client))
+    assert len(res["messages"]) == 1
+    assert "opted out" in res["messages"][0]["text"].lower()
+
+    shipment = db.query(Shipment).filter_by(awb="DLV-FAIL-OPT").first()
+    conv = db.query(Conversation).filter_by(id=conv_id).first()
+    assert shipment.opt_out is True
+    assert shipment.status == "OPTED_OUT"
+    assert conv.state == "OPTED_OUT"
+    assert conv.final_action == "opt_out"
+    assert conv.resolved_at is not None
+
+    # Failed WriteOutbox entry is retained for reconciliation
+    outbox = db.query(WriteOutbox).filter_by(awb="DLV-FAIL-OPT", action_type="opt_out").first()
+    assert outbox is not None
+    assert outbox.status == "failed"
+
+    events = [e.event_type for e in db.query(TimelineEvent).filter_by(awb="DLV-FAIL-OPT").all()]
+    assert "opt_out_remote_failed" in events
+    assert "opt_out" in events
+
+    # Subsequent customer messages, manual ops replies, and voice fallback are all blocked
+    follow_up = asyncio.run(handle_customer_turn(db, conversation_id=conv_id, text="hello?", tms_client=client))
+    assert follow_up == {"messages": []}
+
+    with pytest.raises(HTTPException) as reply_exc:
+        ops_manual_reply(conv_id, OpsReplyRequest(text="Checking in", agent_name="Ops1"), db)
+    assert reply_exc.value.status_code == 403
+
+    with pytest.raises(HTTPException) as voice_exc:
+        ops_trigger_voice("DLV-FAIL-OPT", db)
+    assert voice_exc.value.status_code == 403
