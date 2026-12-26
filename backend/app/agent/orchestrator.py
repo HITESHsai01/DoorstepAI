@@ -1,0 +1,383 @@
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
+
+from sqlalchemy.orm import Session
+
+from app.agent.dates import resolve_reattempt_date
+from app.agent.llm import analyze_customer_turn
+from app.agent.safety import (
+    enforce_egress_opt_out,
+    has_forbidden_promise,
+    is_abusive_message,
+    is_opt_out_message,
+    mask_pii,
+    save_pii_vault,
+    unmask_pii,
+)
+from app.agent.templates import (
+    NO_PROMISE_REPLIES,
+    OPT_OUT_REPLIES,
+    POLITE_CLOSURE_REPLIES,
+    build_opener,
+    resolve_initial_language,
+)
+from app.config import settings
+from app.models import Conversation, Message, PiiVault, Shipment, utc_now
+from app.services.brands import get_brand_config
+from app.tms.client import TmsClient, get_tms_client, hash_api_key
+from app.tms.outbox import execute_tms_write, log_timeline
+
+
+def _get_vault_map(db: Session, awb: str) -> dict:
+    vault = db.query(PiiVault).filter_by(awb=awb).first()
+    return vault.token_map_json if vault and vault.token_map_json else {}
+
+
+def _save_bot_message(db: Session, conv: Conversation, shipment: Shipment, raw_reply: str, vault_map: dict) -> str:
+    """Single egress point for bot replies: enforces opt-out + no-promise guard + PII unmask."""
+    enforce_egress_opt_out(shipment)
+
+    safe_reply = raw_reply
+    if has_forbidden_promise(safe_reply):
+        log_timeline(db, shipment.awb, "policy_blocked", {"reason": "forbidden_promise"}, conv.id)
+        safe_reply = NO_PROMISE_REPLIES.get(conv.language, NO_PROMISE_REPLIES["en"])
+
+    display_text = unmask_pii(safe_reply, vault_map)
+    sanitized_text = mask_pii(display_text, vault_map)
+
+    db.add(Message(conversation_id=conv.id, sender="bot", text=display_text, sanitized_text=sanitized_text))
+    db.commit()
+    return display_text
+
+
+async def start_conversation(
+    db: Session,
+    *,
+    awb: str,
+    tms_api_key: Optional[str] = None,
+    tms_client: Optional[TmsClient] = None,
+) -> dict[str, Any]:
+    """Fetches NDR from TMS, stores shipment + PII vault, and sends the tailored opener."""
+    client = tms_client or get_tms_client(tms_api_key)
+    key_hash = client.key_hash
+
+    # Fetch NDR details for this AWB from TMS
+    ndr_resp = await client.list_ndrs(status="open", awb=awb, priority="high")
+    ndr_list = ndr_resp.get("data", [])
+    if ndr_list:
+        ndr = ndr_list[0]
+    else:
+        # Fallback to shipment endpoint if NDR list is empty
+        ndr = await client.get_shipment(awb, priority="high")
+
+    ndr_id = ndr.get("ndr_id") or f"NDR-{awb}"
+    customer = ndr.get("customer") or {}
+    address = ndr.get("address") or {}
+
+    shipment = db.query(Shipment).filter_by(awb=awb).first()
+    if not shipment:
+        shipment = Shipment(
+            awb=awb,
+            ndr_id=ndr_id,
+            tenant_key_hash=key_hash,
+            brand=ndr.get("brand") or "Dellivery Partner",
+            reason_code=ndr.get("reason_code") or "CUSTOMER_NOT_REACHABLE",
+            courier_remark=ndr.get("courier_remark"),
+            attempt_no=int(ndr.get("attempt_no") or 1),
+            attempted_at=ndr.get("attempted_at"),
+            payment_mode=ndr.get("payment_mode") or "COD",
+            cod_amount=float(ndr.get("cod_amount") or 0.0),
+            items_json=ndr.get("items") or [],
+            city=address.get("city"),
+            pincode=address.get("pincode"),
+            preferred_language=customer.get("preferred_language"),
+            status="OUTREACH_SENT",
+        )
+        db.add(shipment)
+        db.commit()
+
+    vault_map = save_pii_vault(
+        db,
+        awb,
+        name=customer.get("name"),
+        phone=customer.get("phone"),
+        line1=address.get("line1"),
+    )
+
+    lang = resolve_initial_language(shipment.preferred_language, shipment.city)
+    conv_id = f"conv_{uuid.uuid4().hex[:12]}"
+    conv = Conversation(
+        id=conv_id,
+        awb=awb,
+        tenant_key_hash=key_hash,
+        state="OUTREACH_SENT",
+        language=lang,
+        next_reminder_at=datetime.now(timezone.utc) + timedelta(seconds=settings.reminder_delay_seconds),
+    )
+    db.add(conv)
+    log_timeline(db, awb, "ndr_ingested", {"ndr_id": ndr_id, "reason_code": shipment.reason_code}, conv_id)
+    db.commit()
+
+    opener = build_opener(
+        language=lang,
+        customer_name=customer.get("name") or "[NAME]",
+        brand=shipment.brand,
+        reason_code=shipment.reason_code,
+        courier_remark=shipment.courier_remark,
+        cod_amount=shipment.cod_amount,
+    )
+    sent_text = _save_bot_message(db, conv, shipment, opener, vault_map)
+    log_timeline(db, awb, "outreach_sent", {"language": lang}, conv_id)
+    db.commit()
+
+    return {"conversation_id": conv_id, "messages": [{"text": sent_text}]}
+
+
+async def handle_customer_turn(
+    db: Session,
+    *,
+    conversation_id: str,
+    text: str,
+    tms_client: Optional[TmsClient] = None,
+) -> dict[str, Any]:
+    """Processes one customer message synchronously (guards -> LLM -> validation -> TMS outbox)."""
+    conv = db.query(Conversation).filter_by(id=conversation_id).first()
+    if not conv:
+        raise ValueError(f"Conversation {conversation_id} not found")
+
+    shipment = db.query(Shipment).filter_by(awb=conv.awb).first()
+    vault_map = _get_vault_map(db, shipment.awb)
+    brand_cfg = get_brand_config(db, shipment.brand)
+
+    # Save incoming customer message (masked for logs/LLM)
+    sanitized = mask_pii(text, vault_map)
+    db.add(Message(conversation_id=conv.id, sender="customer", text=text, sanitized_text=sanitized))
+    log_timeline(db, shipment.awb, "customer_replied", {"state": conv.state}, conv.id)
+    db.commit()
+
+    # 1. Human Takeover Lock: bypass bot completely
+    if conv.mode == "human":
+        return {"messages": []}
+
+    # 2. Already Opted-Out: silent block
+    if shipment.opt_out or conv.state == "OPTED_OUT":
+        return {"messages": []}
+
+    # 3. Deterministic Pre-Guard: STOP / Opt-Out
+    if is_opt_out_message(text):
+        return await _execute_opt_out(db, conv, shipment, vault_map, tms_client)
+
+    # 4. Deterministic Pre-Guard: Abuse -> polite closure, ZERO TMS write-back
+    if is_abusive_message(text):
+        conv.state = "CLOSED_POLITELY"
+        conv.final_action = "close_politely"
+        shipment.status = "ESCALATED_HUMAN"
+        reply = POLITE_CLOSURE_REPLIES.get(conv.language, POLITE_CLOSURE_REPLIES["en"]).format(
+            contact=brand_cfg["escalation_contact"]
+        )
+        sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+        log_timeline(db, shipment.awb, "closed_politely", {"reason": "abuse"}, conv.id)
+        db.commit()
+        return {"messages": [{"text": sent}]}
+
+    # 5. Call Free LLM Adapter (with PII-masked text ONLY)
+    llm_res = await analyze_customer_turn(
+        sanitized_text=sanitized,
+        state=conv.state,
+        current_language=conv.language,
+        brand=shipment.brand,
+        tone=brand_cfg["tone"],
+        reason_code=shipment.reason_code,
+        draft_outcome=conv.draft_outcome_json,
+    )
+
+    conv.language = llm_res.detected_language
+    conv.token_in += llm_res.token_in
+    conv.token_out += llm_res.token_out
+    conv.llm_cost_inr = round(conv.llm_cost_inr + llm_res.cost_inr, 6)
+    db.commit()
+
+    # LLM-detected opt-out or abuse
+    if llm_res.intent == "opt_out":
+        return await _execute_opt_out(db, conv, shipment, vault_map, tms_client)
+
+    if llm_res.intent == "abuse":
+        conv.state = "CLOSED_POLITELY"
+        conv.final_action = "close_politely"
+        reply = POLITE_CLOSURE_REPLIES.get(conv.language, POLITE_CLOSURE_REPLIES["en"]).format(
+            contact=brand_cfg["escalation_contact"]
+        )
+        sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+        return {"messages": [{"text": sent}]}
+
+    # 6. Discount / Refund Trap -> never promise
+    if llm_res.intent == "discount_request":
+        log_timeline(db, shipment.awb, "policy_blocked", {"reason": "discount_request"}, conv.id)
+        reply = NO_PROMISE_REPLIES.get(conv.language, NO_PROMISE_REPLIES["en"])
+        sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+        return {"messages": [{"text": sent}]}
+
+    # 7. Confirmation Gate Execution
+    if conv.state == "AWAITING_CONFIRMATION" and llm_res.intent == "confirm" and conv.draft_outcome_json:
+        return await _commit_confirmed_action(db, conv, shipment, vault_map, tms_client)
+
+    if conv.state == "AWAITING_CONFIRMATION" and llm_res.intent == "reject":
+        conv.state = "COLLECTING"
+        conv.draft_outcome_json = None
+        db.commit()
+        reply = llm_res.reply_text or "No problem! Please share the updated delivery details you prefer."
+        sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+        return {"messages": [{"text": sent}]}
+
+    # 8. Slot Collection & Deterministic Validation
+    draft = dict(conv.draft_outcome_json or {})
+    conv.state = "COLLECTING"
+
+    if llm_res.intent == "reattempt":
+        date_info = resolve_reattempt_date(day_offset=llm_res.slots.day_offset, requested_date=llm_res.slots.date)
+        slot = llm_res.slots.slot or draft.get("slot")
+
+        if not date_info["valid"]:
+            if date_info["reason"] == "sunday_not_allowed":
+                reply = f"We don't deliver on Sundays. Would {date_info['suggested_date']} work instead? Please also confirm your preferred slot (morning/afternoon/evening)."
+            else:
+                reply = f"Please pick a delivery date between today and the next 3 days (Mon–Sat), such as {date_info['suggested_date']}."
+            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+            return {"messages": [{"text": sent}]}
+
+        if not slot:
+            conv.draft_outcome_json = {"action": "reattempt", "date": date_info["date"], "weekday": date_info["weekday"]}
+            db.commit()
+            reply = f"Got it—{date_info['weekday']} ({date_info['date']}). Which time slot works best: morning, afternoon, or evening?"
+            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+            return {"messages": [{"text": sent}]}
+
+        conv.draft_outcome_json = {
+            "action": "reattempt",
+            "payload": {"date": date_info["date"], "slot": slot, "note": "Customer confirmed via chat"},
+        }
+        conv.state = "AWAITING_CONFIRMATION"
+        db.commit()
+        reply = f"Please confirm: re-attempt your {shipment.brand} order on {date_info['weekday']}, {date_info['date']} in the {slot} slot? (Reply Yes to confirm)"
+        sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+        return {"messages": [{"text": sent}]}
+
+    if llm_res.intent == "address_update":
+        line1 = llm_res.slots.line1 or draft.get("line1")
+        landmark = llm_res.slots.landmark or draft.get("landmark") or "Near main road"
+        pincode = llm_res.slots.pincode or draft.get("pincode")
+        city = llm_res.slots.city or shipment.city or "Mumbai"
+
+        # Fast local 6-digit regex check BEFORE spending a TMS API call!
+        if not pincode or not re.fullmatch(r"\d{6}", str(pincode)):
+            conv.draft_outcome_json = {"action": "address_update", "line1": line1, "landmark": landmark}
+            log_timeline(db, shipment.awb, "pincode_rejected", {"pincode": str(pincode), "reason": "invalid_format"}, conv.id)
+            db.commit()
+            reply = "That pincode doesn't look like a valid 6-digit Indian pincode. Please share a valid 6-digit pincode so we can check serviceability."
+            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+            return {"messages": [{"text": sent}]}
+
+        # Live TMS serviceability check
+        client = tms_client or get_tms_client()
+        pin_check = await client.check_pincode(str(pincode))
+        log_timeline(db, shipment.awb, "pincode_checked", {"pincode": str(pincode), "serviceable": pin_check.get("serviceable")}, conv.id)
+        if not pin_check.get("serviceable", True):
+            db.commit()
+            reply = f"Sorry, pincode {pincode} is currently not serviceable. Please share an alternate serviceable 6-digit pincode or let us know if you'd like to cancel."
+            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+            return {"messages": [{"text": sent}]}
+
+        if not line1:
+            conv.draft_outcome_json = {"action": "address_update", "pincode": str(pincode), "landmark": landmark}
+            db.commit()
+            reply = f"Pincode {pincode} is serviceable! Please share your house/flat number and street address."
+            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+            return {"messages": [{"text": sent}]}
+
+        conv.draft_outcome_json = {
+            "action": "address_update",
+            "payload": {"line1": line1, "landmark": landmark, "city": city, "pincode": str(pincode)},
+        }
+        conv.state = "AWAITING_CONFIRMATION"
+        db.commit()
+        reply = f"Please confirm updating your delivery address to: {line1}, {landmark}, {city} - {pincode}? (Reply Yes to confirm)"
+        sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+        return {"messages": [{"text": sent}]}
+
+    if llm_res.intent == "prepaid":
+        conv.draft_outcome_json = {"action": "prepaid", "payload": {"mode": "prepaid"}}
+        conv.state = "AWAITING_CONFIRMATION"
+        db.commit()
+        reply = f"Please confirm switching your {shipment.brand} order (₹{int(shipment.cod_amount)}) from COD to Prepaid? (Reply Yes to confirm)"
+        sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+        return {"messages": [{"text": sent}]}
+
+    if llm_res.intent == "rto":
+        conv.draft_outcome_json = {"action": "rto", "payload": {"reason": "customer_requested_cancel"}}
+        conv.state = "AWAITING_CONFIRMATION"
+        db.commit()
+        reply = f"Just to be sure, would you like us to cancel and return your {shipment.brand} order to the seller? (Reply Yes to confirm)"
+        sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+        return {"messages": [{"text": sent}]}
+
+    # Off-topic or unclear -> politely steer back to delivery
+    reply = llm_res.reply_text or f"I can only help with your {shipment.brand} delivery. Would you like to reschedule, update your address, switch to prepaid, or cancel?"
+    sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+    return {"messages": [{"text": sent}]}
+
+
+async def _execute_opt_out(db: Session, conv: Conversation, shipment: Shipment, vault_map: dict, tms_client: Optional[TmsClient]) -> dict:
+    client = tms_client or get_tms_client()
+    await execute_tms_write(
+        db, client, awb=shipment.awb, ndr_id=shipment.ndr_id, action_type="opt_out", payload={}, conversation_id=conv.id
+    )
+    reply = OPT_OUT_REPLIES.get(conv.language, OPT_OUT_REPLIES["en"])
+    # Send final opt-out confirmation BEFORE locking shipment.opt_out = True
+    sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+    shipment.opt_out = True
+    shipment.status = "OPTED_OUT"
+    conv.state = "OPTED_OUT"
+    conv.final_action = "opt_out"
+    conv.resolved_at = utc_now()
+    log_timeline(db, shipment.awb, "opt_out", {}, conv.id)
+    db.commit()
+    return {"messages": [{"text": sent}]}
+
+
+async def _commit_confirmed_action(db: Session, conv: Conversation, shipment: Shipment, vault_map: dict, tms_client: Optional[TmsClient]) -> dict:
+    draft = conv.draft_outcome_json
+    action_type = draft["action"]
+    payload = draft["payload"]
+    client = tms_client or get_tms_client()
+
+    conv.state = "WRITE_PENDING"
+    db.commit()
+
+    try:
+        await execute_tms_write(
+            db,
+            client,
+            awb=shipment.awb,
+            ndr_id=shipment.ndr_id,
+            action_type=action_type,
+            payload=payload,
+            conversation_id=conv.id,
+        )
+        conv.state = "RESOLVED"
+        conv.final_action = action_type
+        conv.resolved_at = utc_now()
+        shipment.status = "RESOLVED"
+        db.commit()
+        reply = f"Done! Your {shipment.brand} shipment ({action_type.replace('_', ' ')}) has been updated successfully."
+        sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+        return {"messages": [{"text": sent}]}
+    except Exception:
+        conv.state = "ESCALATED_HUMAN"
+        shipment.status = "ESCALATED_HUMAN"
+        db.commit()
+        reply = "We're verifying your update with our operations team and will confirm shortly."
+        sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+        return {"messages": [{"text": sent}]}
+
