@@ -20,8 +20,12 @@ def require_ops_auth(x_ops_key: Optional[str] = Header(default=None, alias="X-Op
             x_ops_key.encode("utf-8"), settings.ops_api_key.encode("utf-8")
         ):
             raise HTTPException(status_code=401, detail="Invalid or missing X-Ops-Key header.")
-    elif settings.app_env.lower() not in ("development", "dev", "test", "testing"):
-        raise HTTPException(status_code=401, detail="Ops API key is required outside development.")
+        return
+
+    if settings.app_env.lower() in ("development", "local", "test") or settings.allow_open_ops_demo:
+        return
+
+    raise HTTPException(status_code=503, detail="OPS_API_KEY is required outside local/demo mode.")
 
 
 router = APIRouter(prefix="/api/ops", tags=["ops"], dependencies=[Depends(require_ops_auth)])

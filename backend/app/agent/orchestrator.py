@@ -341,7 +341,7 @@ async def handle_customer_turn(
             requested_date = (
                 llm_res.slots.date
                 if (llm_res.slots.date is not None or llm_res.slots.day_offset is not None)
-                else draft.get("date")
+                else (draft.get("date") or (draft.get("payload") or {}).get("date"))
             )
             date_info = resolve_reattempt_date(
                 day_offset=llm_res.slots.day_offset,

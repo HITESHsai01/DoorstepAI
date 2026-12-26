@@ -1,13 +1,29 @@
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000';
-const OPS_API_KEY = import.meta.env.VITE_OPS_API_KEY || '';
-const CHAT_API_KEY = import.meta.env.VITE_CHAT_API_KEY || '';
+const OPS_KEY_STORAGE = 'doorstep_ops_key';
 
-function opsHeaders(): Record<string, string> {
-  return OPS_API_KEY ? { 'X-Ops-Key': OPS_API_KEY } : {};
+export interface ApiError extends Error {
+  status?: number;
 }
 
-function chatStartHeaders(): Record<string, string> {
-  return CHAT_API_KEY ? { 'X-Chat-Key': CHAT_API_KEY } : {};
+export function getOpsApiKey(): string {
+  try {
+    return window.sessionStorage.getItem(OPS_KEY_STORAGE) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setOpsApiKey(key: string): void {
+  try {
+    const trimmed = key.trim();
+    if (trimmed) {
+      window.sessionStorage.setItem(OPS_KEY_STORAGE, trimmed);
+    } else {
+      window.sessionStorage.removeItem(OPS_KEY_STORAGE);
+    }
+  } catch {
+    // Ignore storage access errors in restricted environments
+  }
 }
 
 function chatTokenHeaders(chatToken?: string | null): Record<string, string> {
@@ -15,59 +31,55 @@ function chatTokenHeaders(chatToken?: string | null): Record<string, string> {
 }
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const opsKey = path.startsWith('/api/ops') ? getOpsApiKey() : '';
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
     headers: {
       'Content-Type': 'application/json',
+      ...(opsKey ? { 'X-Ops-Key': opsKey } : {}),
       ...(options?.headers as Record<string, string> | undefined),
     },
   });
   if (!res.ok) {
-    const err = await res.text();
-    throw new Error(err || `HTTP ${res.status}`);
+    const errText = await res.text();
+    const err: ApiError = new Error(errText || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }
 
 export const api = {
-  getKpis: () => request<any>('/api/ops/kpis', { headers: opsHeaders() }),
+  getKpis: () => request<any>('/api/ops/kpis'),
   listShipments: (params?: { status?: string; reason_code?: string }) => {
     const qs = new URLSearchParams();
     if (params?.status) qs.set('status', params.status);
     if (params?.reason_code) qs.set('reason_code', params.reason_code);
     const q = qs.toString();
-    return request<{ items: any[] }>(`/api/ops/shipments${q ? `?${q}` : ''}`, {
-      headers: opsHeaders(),
-    });
+    return request<{ items: any[] }>(`/api/ops/shipments${q ? `?${q}` : ''}`);
   },
-  getShipmentDetail: (awb: string) =>
-    request<any>(`/api/ops/shipments/${awb}`, { headers: opsHeaders() }),
+  getShipmentDetail: (awb: string) => request<any>(`/api/ops/shipments/${awb}`),
   takeover: (convId: string, agentName = 'Gurugram Ops') =>
     request<any>(`/api/ops/conversations/${convId}/takeover`, {
       method: 'POST',
-      headers: opsHeaders(),
       body: JSON.stringify({ agent_name: agentName }),
     }),
   release: (convId: string) =>
     request<any>(`/api/ops/conversations/${convId}/release`, {
       method: 'POST',
-      headers: opsHeaders(),
     }),
   opsReply: (convId: string, text: string) =>
     request<any>(`/api/ops/conversations/${convId}/reply`, {
       method: 'POST',
-      headers: opsHeaders(),
       body: JSON.stringify({ text, agent_name: 'Gurugram Ops' }),
     }),
   triggerVoice: (awb: string) =>
     request<any>(`/api/ops/shipments/${awb}/voice-fallback`, {
       method: 'POST',
-      headers: opsHeaders(),
     }),
   startChat: (payload: { awb?: string; reason_code: string; language: string }) =>
     request<any>('/api/chat/start', {
       method: 'POST',
-      headers: chatStartHeaders(),
       body: JSON.stringify(payload),
     }),
   getChatMessages: (convId: string, chatToken?: string | null) =>

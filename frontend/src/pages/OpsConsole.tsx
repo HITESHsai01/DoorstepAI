@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api } from '../api';
+import { api, setOpsApiKey } from '../api';
 
 interface Props {
   onSelectAwb: (awb: string) => void;
@@ -21,6 +21,8 @@ export default function OpsConsole({ onSelectAwb }: Props) {
   const [items, setItems] = useState<any[]>([]);
   const [reasonFilter, setReasonFilter] = useState('');
   const [error, setError] = useState('');
+  const [authRequired, setAuthRequired] = useState(false);
+  const [opsKeyInput, setOpsKeyInput] = useState('');
   const requestIdRef = useRef(0);
 
   const load = useCallback(async () => {
@@ -33,25 +35,73 @@ export default function OpsConsole({ onSelectAwb }: Props) {
       if (requestId !== requestIdRef.current) return;
       setKpis(k);
       setItems(s.items);
+      setAuthRequired(false);
       setError('');
     } catch (e: any) {
       if (requestId !== requestIdRef.current) return;
+      if (e?.status === 401) {
+        setAuthRequired(true);
+      }
       setError(e.message || 'Failed to reach backend');
     }
   }, [reasonFilter]);
 
   useEffect(() => {
-    load();
-    const id = setInterval(load, 4000);
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+
+    const poll = async () => {
+      try {
+        await load();
+      } finally {
+        if (!cancelled) {
+          timerId = setTimeout(poll, 4000);
+        }
+      }
+    };
+
+    poll();
     return () => {
+      cancelled = true;
       requestIdRef.current += 1;
-      clearInterval(id);
+      if (timerId !== undefined) clearTimeout(timerId);
     };
   }, [load]);
 
+  const handleSaveOpsKey = (e: React.FormEvent) => {
+    e.preventDefault();
+    setOpsApiKey(opsKeyInput);
+    setOpsKeyInput('');
+    setAuthRequired(false);
+    setError('');
+    load();
+  };
+
   return (
     <div className="space-y-6">
-      {error && (
+      {authRequired && (
+        <form
+          onSubmit={handleSaveOpsKey}
+          className="rounded-xl bg-amber-50 border border-amber-200 p-4 flex flex-wrap items-center gap-3"
+        >
+          <span className="text-sm font-semibold text-amber-900">Ops API Key Required</span>
+          <input
+            type="password"
+            value={opsKeyInput}
+            onChange={(e) => setOpsKeyInput(e.target.value)}
+            placeholder="Enter X-Ops-Key..."
+            className="flex-1 min-w-[200px] border border-amber-300 bg-white rounded-lg px-3 py-1.5 text-sm"
+          />
+          <button
+            type="submit"
+            className="px-4 py-1.5 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-700"
+          >
+            Save
+          </button>
+        </form>
+      )}
+
+      {error && !authRequired && (
         <div className="rounded-lg bg-rose-50 border border-rose-200 p-3 text-sm text-rose-700">
           Backend error: {error} (Is uvicorn running on port 8000?)
         </div>

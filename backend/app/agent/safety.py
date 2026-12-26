@@ -111,13 +111,43 @@ def is_abusive_message(text: str) -> bool:
 
 
 NEGATION_RE = re.compile(r"\b(unable to|cannot|can't|not able to|nahi|no)\b|नहीं|मुफ्त नहीं|முடியாது|இல்லை", re.IGNORECASE)
+MAJOR_CLAUSE_SPLIT_RE = re.compile(r"[.!?;।\n]+|\b(?:but|however|lekin)\b|पर|लेकिन|ஆனால்", re.IGNORECASE)
+NEGATED_OFFER_CONTEXT_RE = re.compile(
+    r"(?:\b(?:unable to|cannot|can't|not able to|don't|do not|won't|will not)\b.{0,25}\b(?:offer|give|provide|apply|approve|process|issue)\b|\bnahi\b|नहीं|முடியாது|இல்லை)",
+    re.IGNORECASE,
+)
+AFFIRMATIVE_RESET_RE = re.compile(
+    r"\b(?:we|i|you|they|our|the|offer|give|provide|apply|get|enjoy|approve|process|will|can)\b",
+    re.IGNORECASE,
+)
 
 
 def has_forbidden_promise(reply_text: str) -> bool:
-    """Returns True if an outgoing bot message promises a discount/refund/freebie."""
-    if NEGATION_RE.search(reply_text):
-        return False
-    return bool(FORBIDDEN_PROMISE_RE.search(reply_text))
+    """Returns True if an outgoing message has an unnegated discount/refund/freebie promise."""
+    for major_clause in MAJOR_CLAUSE_SPLIT_RE.split(reply_text):
+        major_clause = major_clause.strip()
+        if not major_clause:
+            continue
+
+        inherited_negation = False
+        for segment in major_clause.split(","):
+            seg = segment.strip()
+            if not seg:
+                continue
+
+            has_negation = bool(NEGATION_RE.search(seg))
+            if has_negation:
+                if NEGATED_OFFER_CONTEXT_RE.search(seg):
+                    inherited_negation = True
+                continue
+
+            if inherited_negation and AFFIRMATIVE_RESET_RE.search(seg):
+                inherited_negation = False
+
+            if not inherited_negation and FORBIDDEN_PROMISE_RE.search(seg):
+                return True
+
+    return False
 
 
 def enforce_egress_opt_out(shipment: Shipment) -> None:

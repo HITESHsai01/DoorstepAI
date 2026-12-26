@@ -41,6 +41,9 @@ def test_abuse_and_forbidden_promises():
 
     assert has_forbidden_promise("Sure, we will give you a 10% off discount!") is True
     assert has_forbidden_promise("We can offer free delivery on your next order.") is True
+    assert has_forbidden_promise("No problem, we offer free delivery") is True
+    assert has_forbidden_promise("I'm unable to offer discounts, refunds, or free delivery.") is False
+    assert has_forbidden_promise("No, we cannot give a refund") is False
     assert has_forbidden_promise("I'm unable to offer discounts or refunds.") is False
 
 

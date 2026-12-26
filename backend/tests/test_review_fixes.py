@@ -462,9 +462,10 @@ def test_chat_token_ownership_and_fail_closed_in_production(monkeypatch):
 
         # Production fail-closed check when keys are unset
         monkeypatch.setattr(settings, "app_env", "production")
+        monkeypatch.setattr(settings, "allow_open_ops_demo", False)
         monkeypatch.setattr(settings, "ops_api_key", "")
         monkeypatch.setattr(settings, "chat_api_key", "")
-        assert client.get("/api/ops/kpis").status_code == 401
+        assert client.get("/api/ops/kpis").status_code == 503
         assert client.post("/api/chat/start", json={"awb": "DLV-REV-1"}).status_code == 401
     finally:
         app.dependency_overrides.clear()
@@ -594,3 +595,53 @@ def test_conversation_preserves_bound_tms_credential_on_turn(monkeypatch):
     finally:
         tms_client_mod._CLIENTS.clear()
         tms_client_mod._CLIENTS.update(orig_clients)
+
+
+def test_draft_date_reused_from_payload_after_confirmation_prompt(monkeypatch):
+    monkeypatch.setenv("EVAL_OFFLINE", "1")
+    monkeypatch.setattr(dates_mod, "today_ist", lambda now=None: date(2026, 12, 26))
+
+    Session = _make_db_factory()
+    db = Session()
+    writes = []
+    client = _mock_tms(writes)
+
+    start = asyncio.run(start_conversation(db, awb="DLV-REV-1", tms_client=client))
+    conv_id = start["conversation_id"]
+
+    # Turn 1: choose +2 -> 2026-12-28 with morning slot -> moves to AWAITING_CONFIRMATION with payload.date
+    t1 = asyncio.run(handle_customer_turn(db, conversation_id=conv_id, text="day after morning", tms_client=client))
+    assert "2026-12-28" in t1["messages"][0]["text"]
+    conv = db.query(Conversation).filter_by(id=conv_id).first()
+    assert conv.state == "AWAITING_CONFIRMATION"
+    assert conv.draft_outcome_json["payload"]["date"] == "2026-12-28"
+
+    # Turn 2: change slot only ("evening") -> must reuse payload["date"] instead of rejecting as missing_date
+    t2 = asyncio.run(handle_customer_turn(db, conversation_id=conv_id, text="evening", tms_client=client))
+    assert "2026-12-28" in t2["messages"][0]["text"]
+    assert "evening" in t2["messages"][0]["text"].lower()
+    db.refresh(conv)
+    assert conv.state == "AWAITING_CONFIRMATION"
+    assert conv.draft_outcome_json["payload"]["date"] == "2026-12-28"
+    assert conv.draft_outcome_json["payload"]["slot"] == "evening"
+
+
+def test_require_ops_auth_fail_closed_and_demo_override(monkeypatch):
+    monkeypatch.setattr(settings, "ops_api_key", "")
+    monkeypatch.setattr(settings, "app_env", "production")
+    monkeypatch.setattr(settings, "allow_open_ops_demo", False)
+
+    with pytest.raises(HTTPException) as exc_info:
+        require_ops_auth(x_ops_key=None)
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == "OPS_API_KEY is required outside local/demo mode."
+
+    # Explicitly allowing open demo overrides fail-closed check
+    monkeypatch.setattr(settings, "allow_open_ops_demo", True)
+    require_ops_auth(x_ops_key=None)
+
+    # Local/development/test environments allow unset ops_api_key even when allow_open_ops_demo is False
+    monkeypatch.setattr(settings, "allow_open_ops_demo", False)
+    for env_name in ("development", "local", "test"):
+        monkeypatch.setattr(settings, "app_env", env_name)
+        require_ops_auth(x_ops_key=None)

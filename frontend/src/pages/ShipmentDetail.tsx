@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api } from '../api';
+import { api, setOpsApiKey } from '../api';
 
 interface Props {
   awb: string;
@@ -13,6 +13,8 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
   const [voiceResult, setVoiceResult] = useState<any>(null);
   const [pollError, setPollError] = useState('');
   const [actionError, setActionError] = useState('');
+  const [authRequired, setAuthRequired] = useState(false);
+  const [opsKeyInput, setOpsKeyInput] = useState('');
   const requestIdRef = useRef(0);
 
   const load = useCallback(async () => {
@@ -21,23 +23,72 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
       const res = await api.getShipmentDetail(awb);
       if (requestId !== requestIdRef.current) return;
       setData(res);
+      setAuthRequired(false);
       setPollError('');
     } catch (e: any) {
       if (requestId !== requestIdRef.current) return;
+      if (e?.status === 401) {
+        setAuthRequired(true);
+      }
       setPollError(e.message || `Failed to load shipment ${awb}`);
     }
   }, [awb]);
 
   useEffect(() => {
-    load();
-    const id = setInterval(load, 3000);
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+
+    const poll = async () => {
+      try {
+        await load();
+      } finally {
+        if (!cancelled) {
+          timerId = setTimeout(poll, 3000);
+        }
+      }
+    };
+
+    poll();
     return () => {
+      cancelled = true;
       requestIdRef.current += 1;
-      clearInterval(id);
+      if (timerId !== undefined) clearTimeout(timerId);
     };
   }, [load]);
 
-  if (!data && pollError) {
+  const handleSaveOpsKey = (e: React.FormEvent) => {
+    e.preventDefault();
+    setOpsApiKey(opsKeyInput);
+    setOpsKeyInput('');
+    setAuthRequired(false);
+    setPollError('');
+    setActionError('');
+    load();
+  };
+
+  const authPrompt = authRequired && (
+    <form
+      onSubmit={handleSaveOpsKey}
+      className="rounded-xl bg-amber-50 border border-amber-200 p-4 flex flex-wrap items-center gap-3"
+    >
+      <span className="text-sm font-semibold text-amber-900">Ops API Key Required</span>
+      <input
+        type="password"
+        value={opsKeyInput}
+        onChange={(e) => setOpsKeyInput(e.target.value)}
+        placeholder="Enter X-Ops-Key..."
+        className="flex-1 min-w-[200px] border border-amber-300 bg-white rounded-lg px-3 py-1.5 text-sm"
+      />
+      <button
+        type="submit"
+        className="px-4 py-1.5 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-700"
+      >
+        Save
+      </button>
+    </form>
+  );
+
+  if (!data && (pollError || authRequired)) {
     return (
       <div className="space-y-4">
         <button
@@ -47,9 +98,12 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
         >
           ← Back to Queue
         </button>
-        <div className="p-3 rounded-lg bg-rose-50 text-rose-700 text-sm border border-rose-200">
-          {pollError}
-        </div>
+        {authPrompt}
+        {pollError && !authRequired && (
+          <div className="p-3 rounded-lg bg-rose-50 text-rose-700 text-sm border border-rose-200">
+            {pollError}
+          </div>
+        )}
       </div>
     );
   }
@@ -67,6 +121,7 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
       else await api.takeover(conversation.id);
       await load();
     } catch (err: any) {
+      if (err?.status === 401) setAuthRequired(true);
       setActionError(err.message || 'Failed to update conversation mode');
     }
   };
@@ -83,6 +138,7 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
       setReplyText((current) => (current === rawDraft ? '' : current));
       await load();
     } catch (err: any) {
+      if (err?.status === 401) setAuthRequired(true);
       setActionError(err.message || 'Failed to send manual reply');
     } finally {
       setReplySending(false);
@@ -96,6 +152,7 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
       setVoiceResult(res);
       await load();
     } catch (err: any) {
+      if (err?.status === 401) setAuthRequired(true);
       setActionError(err.message || 'Failed to trigger voice fallback');
     }
   };
@@ -140,6 +197,8 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
         </div>
       </div>
 
+      {authPrompt}
+
       {actionError && (
         <div className="p-3 rounded-lg bg-rose-50 text-rose-700 text-sm border border-rose-200 flex items-center justify-between gap-2">
           <span>{actionError}</span>
@@ -154,7 +213,7 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
         </div>
       )}
 
-      {pollError && (
+      {pollError && !authRequired && (
         <div className="p-3 rounded-lg bg-amber-50 text-amber-800 text-sm border border-amber-200">
           Refresh warning: {pollError}
         </div>

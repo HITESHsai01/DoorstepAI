@@ -29,6 +29,7 @@ export default function CustomerChat() {
     if (!convId || !chatToken) return;
     let cancelled = false;
     let pollReqId = 0;
+    let timerId: ReturnType<typeof setTimeout> | undefined;
 
     const pollMessages = async () => {
       const currentPollId = ++pollReqId;
@@ -49,17 +50,22 @@ export default function CustomerChat() {
         }
       } catch {
         // Ignore transient poll errors so existing chat stays visible
+      } finally {
+        if (!cancelled) {
+          timerId = setTimeout(pollMessages, 3000);
+        }
       }
     };
 
-    const intervalId = setInterval(pollMessages, 3000);
+    timerId = setTimeout(pollMessages, 3000);
     return () => {
       cancelled = true;
-      clearInterval(intervalId);
+      if (timerId !== undefined) clearTimeout(timerId);
     };
   }, [convId, chatToken]);
 
   const handleStart = async () => {
+    if (starting || sending) return;
     setStarting(true);
     setError('');
     try {
@@ -70,6 +76,7 @@ export default function CustomerChat() {
       });
       syncVersionRef.current += 1;
       activeConvRef.current = res.conversation_id;
+      setSending(false);
       setConvId(res.conversation_id);
       setChatToken(res.chat_token || null);
       setAwb(res.awb);
@@ -173,7 +180,7 @@ export default function CustomerChat() {
 
         <button
           onClick={handleStart}
-          disabled={starting}
+          disabled={starting || sending}
           className="w-full py-2.5 rounded-lg bg-emerald-600 text-white font-semibold text-sm hover:bg-emerald-700 disabled:opacity-50"
         >
           {starting ? 'Starting...' : 'Start WhatsApp Rescue Chat'}
