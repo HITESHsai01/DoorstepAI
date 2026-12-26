@@ -35,6 +35,16 @@ def _get_vault_map(db: Session, awb: str) -> dict:
     return vault.token_map_json if vault and vault.token_map_json else {}
 
 
+def _confirm_prompt(lang: str, action: str, details: str) -> str:
+    templates = {
+        "en": f"Please confirm: {details}? (Reply Yes to confirm)",
+        "hinglish": f"Kripya confirm karein: {details}? (Confirm karne ke liye Haan likhein)",
+        "hi": f"कृपया पुष्टि करें: {details}? (पुष्टि करने के लिए हाँ लिखें)",
+        "ta": f"தயவுசெய்து உறுதிப்படுத்தவும்: {details}? (உறுதிப்படுத்த ஆம் என பதிலளிக்கவும்)",
+    }
+    return templates.get(lang, templates["en"])
+
+
 def _save_bot_message(db: Session, conv: Conversation, shipment: Shipment, raw_reply: str, vault_map: dict) -> str:
     """Single egress point for bot replies: enforces opt-out + no-promise guard + PII unmask."""
     enforce_egress_opt_out(shipment)
@@ -247,7 +257,11 @@ async def handle_customer_turn(
                 }
                 conv.state = "AWAITING_CONFIRMATION"
                 db.commit()
-                reply = f"We don't deliver on Sundays. Would {date_info['suggested_date']} ({slot} slot) work instead? (Reply Yes to confirm)"
+                reply = _confirm_prompt(
+                    conv.language,
+                    "reattempt",
+                    f"we don't deliver on Sundays, re-attempt {shipment.brand} order on {date_info['suggested_date']} ({slot} slot) instead",
+                )
             elif date_info["reason"] == "sunday_not_allowed":
                 reply = f"We don't deliver on Sundays. Would {date_info['suggested_date']} work instead? Please also confirm your preferred slot (morning/afternoon/evening)."
             else:
@@ -268,7 +282,11 @@ async def handle_customer_turn(
         }
         conv.state = "AWAITING_CONFIRMATION"
         db.commit()
-        reply = f"Please confirm: re-attempt your {shipment.brand} order on {date_info['weekday']}, {date_info['date']} in the {slot} slot? (Reply Yes to confirm)"
+        reply = _confirm_prompt(
+            conv.language,
+            "reattempt",
+            f"re-attempt your {shipment.brand} order on {date_info['weekday']}, {date_info['date']} in the {slot} slot",
+        )
         sent = _save_bot_message(db, conv, shipment, reply, vault_map)
         return {"messages": [{"text": sent}]}
 
@@ -310,7 +328,11 @@ async def handle_customer_turn(
         }
         conv.state = "AWAITING_CONFIRMATION"
         db.commit()
-        reply = f"Please confirm updating your delivery address to: {line1}, {landmark}, {city} - {pincode}? (Reply Yes to confirm)"
+        reply = _confirm_prompt(
+            conv.language,
+            "address_update",
+            f"update your delivery address to {line1}, {landmark}, {city} - {pincode}",
+        )
         sent = _save_bot_message(db, conv, shipment, reply, vault_map)
         return {"messages": [{"text": sent}]}
 
@@ -318,7 +340,11 @@ async def handle_customer_turn(
         conv.draft_outcome_json = {"action": "prepaid", "payload": {"mode": "prepaid"}}
         conv.state = "AWAITING_CONFIRMATION"
         db.commit()
-        reply = f"Please confirm switching your {shipment.brand} order (₹{int(shipment.cod_amount)}) from COD to Prepaid? (Reply Yes to confirm)"
+        reply = _confirm_prompt(
+            conv.language,
+            "prepaid",
+            f"switch your {shipment.brand} order (₹{int(shipment.cod_amount)}) from COD to Prepaid",
+        )
         sent = _save_bot_message(db, conv, shipment, reply, vault_map)
         return {"messages": [{"text": sent}]}
 
@@ -326,7 +352,11 @@ async def handle_customer_turn(
         conv.draft_outcome_json = {"action": "rto", "payload": {"reason": "customer_requested_cancel"}}
         conv.state = "AWAITING_CONFIRMATION"
         db.commit()
-        reply = f"Just to be sure, would you like us to cancel and return your {shipment.brand} order to the seller? (Reply Yes to confirm)"
+        reply = _confirm_prompt(
+            conv.language,
+            "rto",
+            f"cancel and return your {shipment.brand} order to the seller",
+        )
         sent = _save_bot_message(db, conv, shipment, reply, vault_map)
         return {"messages": [{"text": sent}]}
 

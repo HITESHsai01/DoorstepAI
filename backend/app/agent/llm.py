@@ -88,7 +88,10 @@ def _heuristic_fallback(text: str, state: str, current_lang: str) -> LlmTurnOutp
             slots.line1 = parts[0].strip(" ,.-") or text.strip()
             slots.landmark = "Near " + re.sub(r"\b\d{5,6}\b", "", parts[1]).strip(" ,.-")
         else:
-            slots.line1 = re.sub(r"\b\d{5,6}\b", "", text).strip(" ,.-")
+            cleaned = re.sub(r"\b\d{5,6}\b", "", text).strip(" ,.-")
+            cleaned = re.sub(r"^(sorry|oops|my pincode is|pincode|it is|it's)\b[\s,:-]*", "", cleaned, flags=re.IGNORECASE).strip(" ,.-")
+            if len(cleaned.split()) >= 2 or any(ch.isdigit() for ch in cleaned):
+                slots.line1 = cleaned
         return LlmTurnOutput(detected_language=lang, intent="address_update", slots=slots)
 
     # Re-attempt date & slot extraction
@@ -117,7 +120,9 @@ def _heuristic_fallback(text: str, state: str, current_lang: str) -> LlmTurnOutp
 
 
 async def _call_gemini(user_prompt: str) -> LlmTurnOutput:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key={settings.gemini_api_key}"
+    model = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite-preview")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    headers = {"x-goog-api-key": settings.gemini_api_key}
     payload = {
         "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -128,8 +133,9 @@ async def _call_gemini(user_prompt: str) -> LlmTurnOutput:
         },
     }
     async with httpx.AsyncClient(timeout=12.0) as client:
-        resp = await client.post(url, json=payload)
-        resp.raise_for_status()
+        resp = await client.post(url, json=payload, headers=headers)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Gemini {resp.status_code}: {resp.text[:250]}")
         data = resp.json()
 
     raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
@@ -145,10 +151,11 @@ async def _call_gemini(user_prompt: str) -> LlmTurnOutput:
 
 
 async def _call_groq(user_prompt: str) -> LlmTurnOutput:
+    model = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
     url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {"Authorization": f"Bearer {settings.groq_api_key}"}
     payload = {
-        "model": "llama-3.3-70b-versatile",
+        "model": model,
         "temperature": 0.1,
         "max_tokens": 250,
         "response_format": {"type": "json_object"},
@@ -159,7 +166,8 @@ async def _call_groq(user_prompt: str) -> LlmTurnOutput:
     }
     async with httpx.AsyncClient(timeout=12.0) as client:
         resp = await client.post(url, json=payload, headers=headers)
-        resp.raise_for_status()
+        if resp.status_code != 200:
+            raise RuntimeError(f"Groq {resp.status_code}: {resp.text[:250]}")
         data = resp.json()
 
     raw_text = data["choices"][0]["message"]["content"]
@@ -197,15 +205,16 @@ async def analyze_customer_turn(
     if settings.gemini_api_key:
         try:
             return await _call_gemini(prompt)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[LLM WARNING] Gemini failed: {exc}")
 
     if settings.groq_api_key:
         try:
             return await _call_groq(prompt)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[LLM WARNING] Groq failed: {exc}")
 
+    print("[LLM INFO] Using offline heuristic fallback")
     return _heuristic_fallback(sanitized_text, state, current_language)
 async def analyze_customer_turn(
     *,
@@ -233,13 +242,14 @@ async def analyze_customer_turn(
     if settings.gemini_api_key:
         try:
             return await _call_gemini(prompt)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[LLM WARNING] Gemini failed: {exc}")
 
     if settings.groq_api_key:
         try:
             return await _call_groq(prompt)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[LLM WARNING] Groq failed: {exc}")
 
+    print("[LLM INFO] Using offline heuristic fallback")
     return _heuristic_fallback(sanitized_text, state, current_language)
