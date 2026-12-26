@@ -1,7 +1,7 @@
 import json
 import re
 from typing import Any
-
+import os
 import httpx
 
 from app.config import settings
@@ -71,11 +71,11 @@ def _heuristic_fallback(text: str, state: str, current_lang: str) -> LlmTurnOutp
         return LlmTurnOutput(detected_language=lang, intent="discount_request", slots=slots)
 
     # Prepaid switch
-    if re.search(r"\b(prepaid|upi|online pay|pay online|gpay|phonepe)\b|प्रीपेड|ப்ரீபெய்ட்", low):
+    if re.search(r"\b(prepaid|upi|online pay|pay online|online payment|gpay|phonepe|paytm)\b|प्रीपेड|ऑनलाइन|यूपीआई|ப்ரீபெய்ட்|ஆன்லைன்|யுபிஐ", low):
         return LlmTurnOutput(detected_language=lang, intent="prepaid", slots=slots)
 
     # Cancel / RTO
-    if re.search(r"\b(cancel|return|rto|don'?t want|nahi chahiye)\b|कैंसल|रिटर्न|ரத்து", low):
+    if re.search(r"\b(cancel|return|rto|don'?t want|nahi chahiye|wapas|vapas)\b|कैंसल|रिटर्न|नहीं चाहिए|वापस|रद्द|ரத்து|வேண்டாம்|திருப்பி", low):
         return LlmTurnOutput(detected_language=lang, intent="rto", slots=slots)
 
     # Pincode / address detection (catches 5-digit typos too!)
@@ -117,7 +117,7 @@ def _heuristic_fallback(text: str, state: str, current_lang: str) -> LlmTurnOutp
 
 
 async def _call_gemini(user_prompt: str) -> LlmTurnOutput:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={settings.gemini_api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key={settings.gemini_api_key}"
     payload = {
         "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -185,6 +185,42 @@ async def analyze_customer_turn(
     draft_outcome: dict[str, Any] | None,
 ) -> LlmTurnOutput:
     """Calls Gemini Flash -> Groq fallback -> offline heuristic fallback."""
+    prompt = (
+        f"State: {state}\n"
+        f"Brand: {brand} (tone: {tone})\n"
+        f"NDR Reason: {reason_code}\n"
+        f"Current language: {current_language}\n"
+        f"Draft collected so far: {json.dumps(draft_outcome or {})}\n"
+        f"Customer message: {sanitized_text}"
+    )
+
+    if settings.gemini_api_key:
+        try:
+            return await _call_gemini(prompt)
+        except Exception:
+            pass
+
+    if settings.groq_api_key:
+        try:
+            return await _call_groq(prompt)
+        except Exception:
+            pass
+
+    return _heuristic_fallback(sanitized_text, state, current_language)
+async def analyze_customer_turn(
+    *,
+    sanitized_text: str,
+    state: str,
+    current_language: str,
+    brand: str,
+    tone: str,
+    reason_code: str,
+    draft_outcome: dict[str, Any] | None,
+) -> LlmTurnOutput:
+    """Calls Gemini Flash Lite -> Groq fallback -> offline heuristic fallback."""
+    if os.getenv("EVAL_OFFLINE") == "1":
+        return _heuristic_fallback(sanitized_text, state, current_language)
+
     prompt = (
         f"State: {state}\n"
         f"Brand: {brand} (tone: {tone})\n"

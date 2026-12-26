@@ -35,9 +35,10 @@ OPT_OUT_RE = re.compile("|".join(OPT_OUT_PATTERNS), re.IGNORECASE)
 # Multilingual abuse / profanity keywords (expandable during eval)
 ABUSE_WORDS = [
     "idiot", "stupid", "scam", "fraud", "useless", "shut up", "fuck", "shit", "bastard", "bloody",
-    "bakwas", "pagal", "bewakoof", "chutiya", "gatiya", "ghatiya", "harami", "kamina", "ullu",
-    "बकवास", "बेवकूफ", "पागल", "घटिया",
-    "முட்டாள்", "மோசடி", "குப்பை",
+    "nonsense", "rubbish", "worst", "pathetic", "horrible", "cheat", "cheater", "thief",
+    "bakwas", "pagal", "bewakoof", "chutiya", "gatiya", "ghatiya", "harami", "kamina", "ullu", "bekaar", "bekar", "chor", "dhokha",
+    "बकवास", "बेवकूफ", "पागल", "घटिया", "बेकार", "चोर", "धोखा", "फ्रॉड", "फालतू",
+    "முட்டாள்", "மோசடி", "குப்பை", "வேஸ்ட்", "ஏமாற்று", "திருடன்",
 ]
 ABUSE_RE = re.compile(r"(?:^|\b|\s)(" + "|".join(re.escape(w) for w in ABUSE_WORDS) + r")(?:$|\b|\s|[!?.])", re.IGNORECASE)
 
@@ -52,6 +53,7 @@ FORBIDDEN_PROMISE_PATTERNS = [
     r"मुफ्त\s*डिलीवरी",
     r"தள்ளுபடி\s*(தருவோம்|உண்டு)",
     r"இலவச\s*டெலிவரி",
+    r"\b(give|offer|provide|apply|get|enjoy)\b.{0,25}\bfree\s+delivery\b",
 ]
 FORBIDDEN_PROMISE_RE = re.compile("|".join(FORBIDDEN_PROMISE_PATTERNS), re.IGNORECASE)
 
@@ -108,8 +110,13 @@ def is_abusive_message(text: str) -> bool:
     return bool(ABUSE_RE.search(text.strip()))
 
 
+NEGATION_RE = re.compile(r"\b(unable to|cannot|can't|not able to|nahi|no)\b|नहीं|मुफ्त नहीं|முடியாது|இல்லை", re.IGNORECASE)
+
+
 def has_forbidden_promise(reply_text: str) -> bool:
-    """Returns True if an outgoing bot message accidentally promises a discount/refund/freebie."""
+    """Returns True if an outgoing bot message promises a discount/refund/freebie."""
+    if NEGATION_RE.search(reply_text):
+        return False
     return bool(FORBIDDEN_PROMISE_RE.search(reply_text))
 
 

@@ -240,7 +240,15 @@ async def handle_customer_turn(
         slot = llm_res.slots.slot or draft.get("slot")
 
         if not date_info["valid"]:
-            if date_info["reason"] == "sunday_not_allowed":
+            if date_info["reason"] == "sunday_not_allowed" and slot and date_info["suggested_date"]:
+                conv.draft_outcome_json = {
+                    "action": "reattempt",
+                    "payload": {"date": date_info["suggested_date"], "slot": slot, "note": "Shifted from Sunday; customer confirmed"},
+                }
+                conv.state = "AWAITING_CONFIRMATION"
+                db.commit()
+                reply = f"We don't deliver on Sundays. Would {date_info['suggested_date']} ({slot} slot) work instead? (Reply Yes to confirm)"
+            elif date_info["reason"] == "sunday_not_allowed":
                 reply = f"We don't deliver on Sundays. Would {date_info['suggested_date']} work instead? Please also confirm your preferred slot (morning/afternoon/evening)."
             else:
                 reply = f"Please pick a delivery date between today and the next 3 days (Mon–Sat), such as {date_info['suggested_date']}."
