@@ -22,7 +22,11 @@ def require_ops_auth(x_ops_key: Optional[str] = Header(default=None, alias="X-Op
             raise HTTPException(status_code=401, detail="Invalid or missing X-Ops-Key header.")
         return
 
-    if settings.app_env.lower() == "development" or settings.allow_unauthenticated_ops:
+    if (
+        settings.app_env.lower() in ("development", "local", "test")
+        or settings.allow_open_ops_demo
+        or settings.allow_unauthenticated_ops
+    ):
         return
 
     raise HTTPException(
