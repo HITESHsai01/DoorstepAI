@@ -1,6 +1,5 @@
 fastapi
 uvicorn[standard]
-python-multipart
 pydantic
 pydantic-settings
 sqlalchemy
@@ -10,3 +9,4 @@ tzdata
 pytest
 pytest-asyncio
 psycopg2-binary
+python-multipart
