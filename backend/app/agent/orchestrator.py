@@ -1,3 +1,4 @@
+import random
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -203,6 +204,12 @@ async def handle_customer_turn(
         draft_outcome=conv.draft_outcome_json,
     )
 
+    draft = conv.draft_outcome_json or {}
+    if draft.get("action") == "reattempt" and llm_res.intent in ("off_topic", "unclear"):
+        if llm_res.slots.slot or re.search(r"\b(anytime|any\s*time|any\s*slot|whenever|kabhi\s*bhi)\b|कभी भी|எப்போது", text.lower()):
+            llm_res.intent = "reattempt"
+            llm_res.slots.slot = llm_res.slots.slot or random.choice(("morning", "afternoon", "evening"))
+
     conv.language = llm_res.detected_language
     conv.token_in += llm_res.token_in
     conv.token_out += llm_res.token_out
@@ -246,7 +253,10 @@ async def handle_customer_turn(
     conv.state = "COLLECTING"
 
     if llm_res.intent == "reattempt":
-        date_info = resolve_reattempt_date(day_offset=llm_res.slots.day_offset, requested_date=llm_res.slots.date)
+        date_info = resolve_reattempt_date(
+            day_offset=llm_res.slots.day_offset,
+            requested_date=llm_res.slots.date or draft.get("date"),
+        )
         slot = llm_res.slots.slot or draft.get("slot")
 
         if not date_info["valid"]:

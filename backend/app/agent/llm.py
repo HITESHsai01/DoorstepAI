@@ -1,4 +1,5 @@
 import json
+import random
 import re
 from typing import Any
 import os
@@ -34,6 +35,7 @@ Rules:
 - Match the customer's exact script: English -> en, Roman Hindi -> hinglish, Devanagari -> hi, Tamil script -> ta.
 - For relative dates: today=0, tomorrow/kal/நாளை=1, day after/parso/நாளை மறுநாள்=2.
 - Slots must be one of: morning, afternoon, evening.
+- If the customer says "anytime", "any slot", "whenever", "kabhi bhi", "कभी भी", or "எப்போது வேண்டுமானாலும்" when asked for a time slot, set intent="reattempt" and pick a random valid TMS slot from: morning, afternoon, or evening.
 - If the conversation state is AWAITING_CONFIRMATION and the user says yes/haan/ok/correct/ஆம், set intent="confirm".
 """
 
@@ -108,6 +110,8 @@ def _heuristic_fallback(text: str, state: str, current_lang: str) -> LlmTurnOutp
         slots.slot = "afternoon"
     elif re.search(r"\b(evening|sham|shaam)\b|शाम|மாலை", low):
         slots.slot = "evening"
+    elif re.search(r"\b(anytime|any\s*time|any\s*slot|whenever|kabhi\s*bhi)\b|कभी भी|எப்போது", low):
+        slots.slot = random.choice(("morning", "afternoon", "evening"))
 
     if slots.day_offset is not None or slots.slot is not None:
         return LlmTurnOutput(detected_language=lang, intent="reattempt", slots=slots)
