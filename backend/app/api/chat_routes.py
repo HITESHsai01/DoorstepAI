@@ -1,6 +1,9 @@
+from collections import deque
 import hashlib
 import hmac
 import secrets
+import threading
+import time
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -32,7 +35,31 @@ def verify_chat_token(conversation_id: str, awb: str, token: str) -> bool:
     return hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))
 
 
+_CHAT_START_RATE_LIMIT = 5
+_CHAT_START_RATE_WINDOW_SEC = 60.0
+_open_chat_start_timestamps: deque[float] = deque()
+_open_chat_start_lock = threading.Lock()
+
+
+def _enforce_open_chat_rate_limit() -> None:
+    now = time.monotonic()
+    cutoff = now - _CHAT_START_RATE_WINDOW_SEC
+    with _open_chat_start_lock:
+        while _open_chat_start_timestamps and _open_chat_start_timestamps[0] <= cutoff:
+            _open_chat_start_timestamps.popleft()
+        if len(_open_chat_start_timestamps) >= _CHAT_START_RATE_LIMIT:
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded for open chat demo: maximum 5 chat starts per minute.",
+            )
+        _open_chat_start_timestamps.append(now)
+
+
 def require_chat_start_auth(x_chat_key: Optional[str] = Header(default=None, alias="X-Chat-Key")) -> None:
+    if settings.allow_open_chat_demo:
+        _enforce_open_chat_rate_limit()
+        return
+
     if settings.chat_api_key:
         if not x_chat_key or not hmac.compare_digest(
             x_chat_key.encode("utf-8"), settings.chat_api_key.encode("utf-8")

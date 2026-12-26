@@ -463,11 +463,80 @@ def test_chat_token_ownership_and_fail_closed_in_production(monkeypatch):
         # Production fail-closed check when keys are unset
         monkeypatch.setattr(settings, "app_env", "production")
         monkeypatch.setattr(settings, "allow_unauthenticated_ops", False)
+        monkeypatch.setattr(settings, "allow_open_ops_demo", False)
+        monkeypatch.setattr(settings, "allow_open_chat_demo", False)
         monkeypatch.setattr(settings, "ops_api_key", "")
         monkeypatch.setattr(settings, "chat_api_key", "")
         assert client.get("/api/ops/kpis").status_code == 503
         assert client.post("/api/chat/start", json={"awb": "DLV-REV-1"}).status_code == 401
     finally:
+        app.dependency_overrides.clear()
+
+
+def test_open_chat_demo_auth_and_rate_limit(monkeypatch):
+    import time
+    from app.api import chat_routes
+
+    monkeypatch.setenv("EVAL_OFFLINE", "1")
+    Session = _make_db_factory(shared=True)
+
+    def override_get_db():
+        db = Session()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    base_t = time.monotonic() + 10.0
+    fake_now = [base_t]
+    monkeypatch.setattr(chat_routes.time, "monotonic", lambda: fake_now[0])
+    chat_routes._open_chat_start_timestamps.clear()
+
+    writes = []
+    mock_tms = _mock_tms(writes)
+    monkeypatch.setattr(chat_routes, "get_tms_client", lambda *_a, **_kw: mock_tms)
+    monkeypatch.setattr(orchestrator, "get_tms_client", lambda *_a, **_kw: mock_tms)
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        client = TestClient(app)
+        monkeypatch.setattr(settings, "app_env", "production")
+        monkeypatch.setattr(settings, "chat_api_key", "")
+
+        # 1. Production with flag off -> 401
+        monkeypatch.setattr(settings, "allow_open_chat_demo", False)
+        blocked = client.post("/api/chat/start", json={"awb": "DLV-REV-1"})
+        assert blocked.status_code == 401
+        assert blocked.json()["detail"] == "Chat API key is required outside development."
+
+        # 2. Production with flag on -> allows up to 5 requests/min without X-Chat-Key
+        monkeypatch.setattr(settings, "allow_open_chat_demo", True)
+        for _ in range(5):
+            ok = client.post("/api/chat/start", json={"awb": "DLV-REV-1"})
+            assert ok.status_code == 200
+            assert ok.json()["chat_token"]
+            fake_now[0] += 1.0
+
+        # 3. 6th start within a minute -> 429 with clear message
+        limited = client.post("/api/chat/start", json={"awb": "DLV-REV-1"})
+        assert limited.status_code == 429
+        assert "5 chat starts per minute" in limited.json()["detail"]
+
+        # 4. After window expires (>60s from first call) -> succeeds again (even if chat_api_key is configured)
+        fake_now[0] = base_t + 61.0
+        monkeypatch.setattr(settings, "chat_api_key", "chat-secret-1")
+        recovered = client.post("/api/chat/start", json={"awb": "DLV-REV-1"})
+        assert recovered.status_code == 200
+
+        # 5. Flag off + chat_api_key set -> enforces X-Chat-Key
+        monkeypatch.setattr(settings, "allow_open_chat_demo", False)
+        assert client.post("/api/chat/start", json={"awb": "DLV-REV-1"}).status_code == 401
+        assert (
+            client.post("/api/chat/start", json={"awb": "DLV-REV-1"}, headers={"X-Chat-Key": "chat-secret-1"}).status_code
+            == 200
+        )
+    finally:
+        chat_routes._open_chat_start_timestamps.clear()
         app.dependency_overrides.clear()
 
 
@@ -630,25 +699,32 @@ def test_require_ops_auth_fail_closed_and_demo_override(monkeypatch):
     monkeypatch.setattr(settings, "ops_api_key", "")
     monkeypatch.setattr(settings, "app_env", "production")
     monkeypatch.setattr(settings, "allow_unauthenticated_ops", False)
+    monkeypatch.setattr(settings, "allow_open_ops_demo", False)
 
     with pytest.raises(HTTPException) as exc_info:
         require_ops_auth(x_ops_key=None)
     assert exc_info.value.status_code == 503
     assert exc_info.value.detail == "Operations API is misconfigured: OPS_API_KEY is required."
 
-    # Explicitly allowing unauthenticated ops overrides fail-closed check
+    # Explicitly allowing open ops demo (or unauthenticated ops) overrides fail-closed check
+    monkeypatch.setattr(settings, "allow_open_ops_demo", True)
+    require_ops_auth(x_ops_key=None)
+    monkeypatch.setattr(settings, "allow_open_ops_demo", False)
+
     monkeypatch.setattr(settings, "allow_unauthenticated_ops", True)
     require_ops_auth(x_ops_key=None)
 
-    # Only development allows unset ops_api_key when allow_unauthenticated_ops is False
+    # Local/demo environments allow unset ops_api_key when demo overrides are False
     monkeypatch.setattr(settings, "allow_unauthenticated_ops", False)
-    monkeypatch.setattr(settings, "app_env", "development")
-    require_ops_auth(x_ops_key=None)
+    for dev_env in ("development", "local", "test"):
+        monkeypatch.setattr(settings, "app_env", dev_env)
+        require_ops_auth(x_ops_key=None)
 
     monkeypatch.setattr(settings, "app_env", "staging")
     with pytest.raises(HTTPException) as exc_staging:
         require_ops_auth(x_ops_key=None)
     assert exc_staging.value.status_code == 503
+    assert exc_staging.value.detail == "Operations API is misconfigured: OPS_API_KEY is required."
 
 
 def test_opt_out_persists_locally_even_when_tms_write_fails(monkeypatch):
