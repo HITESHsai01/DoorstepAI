@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, clearOpsKey, setOpsKey } from '../api';
+import VoiceCallModal from '../components/VoiceCallModal';
+import { playAudioOrFallback, stopAllAudio } from '../utils/speech';
 
 interface Props {
   awb: string;
@@ -11,6 +13,8 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
   const [replyText, setReplyText] = useState('');
   const [replySending, setReplySending] = useState(false);
   const [voiceResult, setVoiceResult] = useState<any>(null);
+  const [playingVoice, setPlayingVoice] = useState(false);
+  const [showVoiceModal, setShowVoiceModal] = useState(false);
   const [pollError, setPollError] = useState('');
   const [actionError, setActionError] = useState('');
   const [authRequired, setAuthRequired] = useState(false);
@@ -54,6 +58,7 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
       cancelled = true;
       requestIdRef.current += 1;
       if (timerId !== undefined) clearTimeout(timerId);
+      stopAllAudio();
     };
   }, [load]);
 
@@ -167,6 +172,33 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
     }
   };
 
+  const handlePlayVoiceCall = async () => {
+    if (!voiceResult?.script) return;
+    if (playingVoice) {
+      stopAllAudio();
+      setPlayingVoice(false);
+      return;
+    }
+    setActionError('');
+    setPlayingVoice(true);
+    try {
+      const res = await api.speakOpsScript(awb, voiceResult.script, voiceResult.language || 'en');
+      playAudioOrFallback(
+        res.audio,
+        voiceResult.script,
+        voiceResult.language || 'en',
+        () => setPlayingVoice(false)
+      );
+    } catch (err: any) {
+      setPlayingVoice(false);
+      if (err?.status === 401) {
+        clearOpsKey();
+        setAuthRequired(true);
+      }
+      setActionError(err.message || 'Failed to play voice call');
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -230,9 +262,34 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
       )}
 
       {voiceResult && (
-        <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-sm">
-          <div className="font-semibold text-amber-900">Simulated Voice Call Placed ({voiceResult.language.toUpperCase()})</div>
-          <p className="mt-1 text-amber-800">{voiceResult.script}</p>
+        <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-sm flex flex-wrap items-start justify-between gap-3">
+          <div className="flex-1 min-w-[220px]">
+            <div className="font-semibold text-amber-900">Simulated Voice Call Placed ({voiceResult.language.toUpperCase()})</div>
+            <p className="mt-1 text-amber-800">{voiceResult.script}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handlePlayVoiceCall}
+              className="px-3.5 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700"
+            >
+              {playingVoice ? 'Stop' : 'Play Voice Call'}
+            </button>
+            {conversation && (
+              <button
+                type="button"
+                onClick={() => {
+                  stopAllAudio();
+                  setPlayingVoice(false);
+                  setShowVoiceModal(true);
+                }}
+                disabled={shipment.opt_out}
+                className="px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-40"
+              >
+                Talk to AI (Live Call)
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -317,6 +374,26 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
           </div>
         </div>
       </div>
+
+      {conversation && (
+        <VoiceCallModal
+          isOpen={showVoiceModal}
+          onClose={() => setShowVoiceModal(false)}
+          onRefresh={load}
+          awb={shipment.awb}
+          brand={shipment.brand}
+          convId={conversation.id}
+          convMode={conversation.mode || 'bot'}
+          initialLanguage={voiceResult?.language || conversation.language}
+          initialMessages={messages}
+          initialGreeting={voiceResult?.script}
+          channel="ops"
+          onAuthRequired={() => {
+            clearOpsKey();
+            setAuthRequired(true);
+          }}
+        />
+      )}
     </div>
   );
 }

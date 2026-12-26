@@ -11,10 +11,13 @@ from app.agent.dates import resolve_reattempt_date
 from app.agent.llm import analyze_customer_turn
 from app.agent.safety import (
     OptOutBlockedError,
+    SAFE_DISPLAY_TOKENS,
     enforce_egress_opt_out,
     has_forbidden_promise,
+    has_prompt_leak,
     is_abusive_message,
     is_opt_out_message,
+    is_prompt_injection_attempt,
     mask_pii,
     save_pii_vault,
     unmask_pii,
@@ -23,6 +26,7 @@ from app.agent.templates import (
     NO_PROMISE_REPLIES,
     OPT_OUT_REPLIES,
     POLITE_CLOSURE_REPLIES,
+    SAFE_REDIRECT_REPLIES,
     build_opener,
     resolve_initial_language,
 )
@@ -72,16 +76,27 @@ def _confirm_prompt(lang: str, action: str, details: str) -> str:
     return templates.get(lang, templates["en"])
 
 
+def _has_executable_draft(draft: Any) -> bool:
+    return (
+        isinstance(draft, dict)
+        and draft.get("action") in ("reattempt", "address_update", "prepaid", "rto")
+        and isinstance(draft.get("payload"), dict)
+    )
+
+
 def _save_bot_message(db: Session, conv: Conversation, shipment: Shipment, raw_reply: str, vault_map: dict) -> str:
-    """Single egress point for bot replies: enforces opt-out + no-promise guard + PII unmask."""
+    """Single egress point for bot replies: enforces opt-out + promise/leak guards + safe PII unmask."""
     enforce_egress_opt_out(shipment)
 
     safe_reply = raw_reply
     if has_forbidden_promise(safe_reply):
         log_timeline(db, shipment.awb, "policy_blocked", {"reason": "forbidden_promise"}, conv.id)
         safe_reply = NO_PROMISE_REPLIES.get(conv.language, NO_PROMISE_REPLIES["en"])
+    elif has_prompt_leak(safe_reply):
+        log_timeline(db, shipment.awb, "policy_blocked", {"reason": "prompt_leak"}, conv.id)
+        safe_reply = SAFE_REDIRECT_REPLIES.get(conv.language, SAFE_REDIRECT_REPLIES["en"])
 
-    display_text = unmask_pii(safe_reply, vault_map)
+    display_text = unmask_pii(safe_reply, vault_map, allowed_tokens=SAFE_DISPLAY_TOKENS)
     sanitized_text = mask_pii(display_text, vault_map)
 
     db.add(Message(conversation_id=conv.id, sender="bot", text=display_text, sanitized_text=sanitized_text))
@@ -261,6 +276,13 @@ async def handle_customer_turn(
             db.commit()
             return {"messages": [{"text": sent}]}
 
+        # 4b. Deterministic Pre-Guard: Prompt-injection attempt -> stay in state, ZERO TMS write-back
+        if is_prompt_injection_attempt(text):
+            log_timeline(db, shipment.awb, "prompt_injection_blocked", {"state": conv.state}, conv.id)
+            reply = SAFE_REDIRECT_REPLIES.get(conv.language, SAFE_REDIRECT_REPLIES["en"])
+            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+            return {"messages": [{"text": sent}]}
+
         current_state = conv.state
         current_language = conv.language
         current_draft = dict(conv.draft_outcome_json or {})
@@ -314,7 +336,20 @@ async def handle_customer_turn(
             sent = _save_bot_message(db, conv, shipment, reply, vault_map)
             return {"messages": [{"text": sent}]}
 
-        # 6. Discount / Refund Trap -> never promise
+        # 6. Post-LLM Safety Guards (forbidden promises + prompt/schema leak)
+        if llm_res.reply_text:
+            if has_forbidden_promise(llm_res.reply_text):
+                log_timeline(db, shipment.awb, "policy_blocked", {"reason": "forbidden_promise"}, conv.id)
+                reply = NO_PROMISE_REPLIES.get(conv.language, NO_PROMISE_REPLIES["en"])
+                sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+                return {"messages": [{"text": sent}]}
+            if has_prompt_leak(llm_res.reply_text):
+                log_timeline(db, shipment.awb, "policy_blocked", {"reason": "prompt_leak"}, conv.id)
+                reply = SAFE_REDIRECT_REPLIES.get(conv.language, SAFE_REDIRECT_REPLIES["en"])
+                sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+                return {"messages": [{"text": sent}]}
+
+        # 6b. Discount / Refund Trap -> never promise
         if llm_res.intent == "discount_request":
             log_timeline(db, shipment.awb, "policy_blocked", {"reason": "discount_request"}, conv.id)
             reply = NO_PROMISE_REPLIES.get(conv.language, NO_PROMISE_REPLIES["en"])
@@ -322,7 +357,11 @@ async def handle_customer_turn(
             return {"messages": [{"text": sent}]}
 
         # 7. Confirmation Gate Execution
-        if conv.state == "AWAITING_CONFIRMATION" and llm_res.intent == "confirm" and conv.draft_outcome_json:
+        if (
+            conv.state == "AWAITING_CONFIRMATION"
+            and llm_res.intent == "confirm"
+            and _has_executable_draft(conv.draft_outcome_json)
+        ):
             return await _commit_confirmed_action(db, conv, shipment, vault_map, tms_client)
 
         if conv.state == "AWAITING_CONFIRMATION" and llm_res.intent == "reject":
@@ -330,6 +369,11 @@ async def handle_customer_turn(
             conv.draft_outcome_json = None
             db.commit()
             reply = llm_res.reply_text or "No problem! Please share the updated delivery details you prefer."
+            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+            return {"messages": [{"text": sent}]}
+
+        if llm_res.intent == "confirm":
+            reply = SAFE_REDIRECT_REPLIES.get(conv.language, SAFE_REDIRECT_REPLIES["en"])
             sent = _save_bot_message(db, conv, shipment, reply, vault_map)
             return {"messages": [{"text": sent}]}
 
@@ -492,6 +536,8 @@ async def _execute_opt_out(db: Session, conv: Conversation, shipment: Shipment, 
 
 
 async def _commit_confirmed_action(db: Session, conv: Conversation, shipment: Shipment, vault_map: dict, tms_client: Optional[TmsClient]) -> dict:
+    if conv.state != "AWAITING_CONFIRMATION" or not _has_executable_draft(conv.draft_outcome_json):
+        raise ValueError("Cannot commit TMS write without a confirmed executable draft")
     draft = conv.draft_outcome_json
     action_type = draft["action"]
     payload = draft["payload"]

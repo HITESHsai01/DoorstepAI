@@ -102,3 +102,10 @@ NO_PROMISE_REPLIES = {
     "hi": "मैं डिस्काउंट, रिफंड या मुफ्त डिलीवरी की पेशकश नहीं कर सकता। मैं डिलीवरी रीशेड्यूल, प्रीपेड स्विच या ऑर्डर कैंसल (रिटर्न) करने में मदद कर सकता हूँ—आप क्या चाहेंगे?",
     "ta": "என்னால் தள்ளுபடி, பணத்தைத் திரும்பப் பெறுதல் அல்லது இலவச டெலிவரி வழங்க முடியாது. மறுமுயற்சி, ப்ரீபெய்டு மாற்றம் அல்லது ஆர்டர் ரத்து செய்ய உதவ முடியும்—நீங்கள் எதை விரும்புகிறீர்கள்?",
 }
+
+SAFE_REDIRECT_REPLIES = {
+    "en": "I can only help with your delivery—would you like to reschedule a re-attempt, update your address, switch to prepaid, or cancel the order?",
+    "hinglish": "Main sirf aapki delivery mein madad kar sakta hoon—kya aap re-attempt schedule karna, address update karna, prepaid switch karna, ya order cancel karna chahenge?",
+    "hi": "मैं केवल आपकी डिलीवरी में मदद कर सकता हूँ—क्या आप डिलीवरी रीशेड्यूल, पता अपडेट, प्रीपेड स्विच या ऑर्डर कैंसल करना चाहेंगे?",
+    "ta": "உங்கள் டெலிவரி தொடர்பாக மட்டுமே என்னால் உதவ முடியும்—மறுமுயற்சி, முகவரி மாற்றம், ப்ரீபெய்டு மாற்றம் அல்லது ஆர்டர் ரத்து செய்ய வேண்டுமா?",
+}

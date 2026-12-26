@@ -1,5 +1,15 @@
+import type { SynthesizedAudio } from './utils/speech';
+
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000';
 const OPS_KEY_STORAGE = 'doorstep_ops_key';
+
+export interface VoiceTurnResponse {
+  transcript: string;
+  messages: Array<{ text: string }>;
+  audio: SynthesizedAudio | null;
+  state?: string;
+  mode?: string;
+}
 
 export interface ApiError extends Error {
   status?: number;
@@ -39,11 +49,13 @@ function chatTokenHeaders(chatToken?: string | null): Record<string, string> {
 }
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
-  const opsKey = path.startsWith('/api/ops/') ? getOpsKey() : '';
+  const needsOpsKey = path.startsWith('/api/ops/') || path.startsWith('/api/voice/ops/');
+  const opsKey = needsOpsKey ? getOpsKey() : '';
+  const isFormData = typeof FormData !== 'undefined' && options?.body instanceof FormData;
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
     headers: {
-      'Content-Type': 'application/json',
+      ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
       ...(opsKey ? { 'X-Ops-Key': opsKey } : {}),
       ...(options?.headers as Record<string, string> | undefined),
     },
@@ -85,6 +97,33 @@ export const api = {
     request<any>(`/api/ops/shipments/${awb}/voice-fallback`, {
       method: 'POST',
     }),
+  speakOpsScript: (awb: string, text: string, language: string) =>
+    request<{ audio: SynthesizedAudio | null }>(`/api/voice/ops/${awb}/speak`, {
+      method: 'POST',
+      body: JSON.stringify({ text, language }),
+    }),
+  sendOpsVoiceTurn: (
+    convId: string,
+    payload: { audio?: Blob; transcript?: string; language?: string }
+  ) => {
+    if (payload.audio) {
+      const formData = new FormData();
+      formData.append('audio', payload.audio, 'recording.webm');
+      if (payload.language) formData.append('language', payload.language);
+      if (payload.transcript) formData.append('transcript', payload.transcript);
+      return request<VoiceTurnResponse>(`/api/voice/ops/${convId}/turn`, {
+        method: 'POST',
+        body: formData,
+      });
+    }
+    return request<VoiceTurnResponse>(`/api/voice/ops/${convId}/turn`, {
+      method: 'POST',
+      body: JSON.stringify({
+        transcript: payload.transcript || '',
+        language: payload.language,
+      }),
+    });
+  },
   startChat: (payload: { awb?: string; reason_code: string; language: string }) =>
     request<any>('/api/chat/start', {
       method: 'POST',
@@ -99,5 +138,56 @@ export const api = {
       method: 'POST',
       headers: chatTokenHeaders(chatToken),
       body: JSON.stringify({ text }),
+    }),
+  sendVoiceTurn: (
+    convId: string,
+    audioBlob: Blob,
+    language: string,
+    chatToken?: string | null
+  ) => {
+    const formData = new FormData();
+    formData.append('audio', audioBlob, 'recording.webm');
+    formData.append('language', language);
+    return request<VoiceTurnResponse>(`/api/voice/chat/${convId}/turn`, {
+      method: 'POST',
+      headers: chatTokenHeaders(chatToken),
+      body: formData,
+    });
+  },
+  sendChatVoiceTurn: (
+    convId: string,
+    payload: { audio?: Blob; transcript?: string; language?: string },
+    chatToken?: string | null
+  ) => {
+    if (payload.audio) {
+      const formData = new FormData();
+      formData.append('audio', payload.audio, 'recording.webm');
+      if (payload.language) formData.append('language', payload.language);
+      if (payload.transcript) formData.append('transcript', payload.transcript);
+      return request<VoiceTurnResponse>(`/api/voice/chat/${convId}/turn`, {
+        method: 'POST',
+        headers: chatTokenHeaders(chatToken),
+        body: formData,
+      });
+    }
+    return request<VoiceTurnResponse>(`/api/voice/chat/${convId}/turn`, {
+      method: 'POST',
+      headers: chatTokenHeaders(chatToken),
+      body: JSON.stringify({
+        transcript: payload.transcript || '',
+        language: payload.language,
+      }),
+    });
+  },
+  speakChatReply: (
+    convId: string,
+    text: string,
+    language: string,
+    chatToken?: string | null
+  ) =>
+    request<{ audio: SynthesizedAudio | null }>(`/api/voice/chat/${convId}/speak`, {
+      method: 'POST',
+      headers: chatTokenHeaders(chatToken),
+      body: JSON.stringify({ text, language }),
     }),
 };

@@ -4,8 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.chat_routes import router as chat_router
 from app.api.eval_routes import router as eval_router
 from app.api.ops_routes import router as ops_router
-
-from app.api.eval_routes import router as eval_router
+from app.api.voice_routes import router as voice_router
 from app.config import settings
 from app.db import SessionLocal, init_db
 from app.services.brands import seed_brand_configs
@@ -33,9 +32,9 @@ app.add_middleware(
 )
 
 app.include_router(eval_router)
-app.include_router(eval_router)
 app.include_router(ops_router)
 app.include_router(chat_router)
+app.include_router(voice_router)
 
 @app.get("/health")
 def health_check():
