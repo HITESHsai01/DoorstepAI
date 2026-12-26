@@ -20,6 +20,8 @@ def require_ops_auth(x_ops_key: Optional[str] = Header(default=None, alias="X-Op
             x_ops_key.encode("utf-8"), settings.ops_api_key.encode("utf-8")
         ):
             raise HTTPException(status_code=401, detail="Invalid or missing X-Ops-Key header.")
+    elif settings.app_env.lower() not in ("development", "dev", "test", "testing"):
+        raise HTTPException(status_code=401, detail="Ops API key is required outside development.")
 
 
 router = APIRouter(prefix="/api/ops", tags=["ops"], dependencies=[Depends(require_ops_auth)])
@@ -160,6 +162,8 @@ async def takeover_conversation(conversation_id: str, body: TakeoverRequest, db:
         conv = db.query(Conversation).filter_by(id=conversation_id).first()
         if not conv:
             raise HTTPException(status_code=404, detail="Conversation not found")
+        if conv.state == "SUPERSEDED":
+            raise HTTPException(status_code=409, detail="Conversation has been superseded by a newer session.")
 
         draft = dict(conv.draft_outcome_json or {})
         if conv.state != "HUMAN_TAKEOVER":
@@ -179,6 +183,8 @@ async def release_conversation(conversation_id: str, db: Session = Depends(get_d
         conv = db.query(Conversation).filter_by(id=conversation_id).first()
         if not conv:
             raise HTTPException(status_code=404, detail="Conversation not found")
+        if conv.state == "SUPERSEDED":
+            raise HTTPException(status_code=409, detail="Conversation has been superseded by a newer session.")
 
         draft = dict(conv.draft_outcome_json or {})
         saved_state = draft.pop("_pre_takeover_state", None)
@@ -197,6 +203,8 @@ def ops_manual_reply(conversation_id: str, body: OpsReplyRequest, db: Session = 
     conv = db.query(Conversation).filter_by(id=conversation_id).first()
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    if conv.state == "SUPERSEDED":
+        raise HTTPException(status_code=409, detail="Conversation has been superseded by a newer session.")
     shipment = db.query(Shipment).filter_by(awb=conv.awb).first()
 
     try:

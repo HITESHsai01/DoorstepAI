@@ -13,6 +13,7 @@ export default function CustomerChat() {
   const [language, setLanguage] = useState('hinglish');
   const [awbInput, setAwbInput] = useState('');
   const [convId, setConvId] = useState<string | null>(null);
+  const [chatToken, setChatToken] = useState<string | null>(null);
   const [awb, setAwb] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -25,7 +26,7 @@ export default function CustomerChat() {
   const syncVersionRef = useRef(0);
 
   useEffect(() => {
-    if (!convId) return;
+    if (!convId || !chatToken) return;
     let cancelled = false;
     let pollReqId = 0;
 
@@ -33,7 +34,7 @@ export default function CustomerChat() {
       const currentPollId = ++pollReqId;
       const syncSnapshot = syncVersionRef.current;
       try {
-        const res = await api.getChatMessages(convId);
+        const res = await api.getChatMessages(convId, chatToken);
         if (cancelled || currentPollId !== pollReqId) return;
         if (syncVersionRef.current !== syncSnapshot || inFlightSendRef.current > 0) return;
         if (Array.isArray(res.messages)) {
@@ -56,7 +57,7 @@ export default function CustomerChat() {
       cancelled = true;
       clearInterval(intervalId);
     };
-  }, [convId]);
+  }, [convId, chatToken]);
 
   const handleStart = async () => {
     setStarting(true);
@@ -70,6 +71,7 @@ export default function CustomerChat() {
       syncVersionRef.current += 1;
       activeConvRef.current = res.conversation_id;
       setConvId(res.conversation_id);
+      setChatToken(res.chat_token || null);
       setAwb(res.awb);
       setMessages(res.messages.map((m: any, i: number) => ({ id: `init-${i}`, sender: 'bot', text: m.text })));
     } catch (e: any) {
@@ -84,6 +86,7 @@ export default function CustomerChat() {
     if (!input.trim() || !convId || sending) return;
 
     const targetConvId = convId;
+    const targetChatToken = chatToken;
     const text = input.trim();
     const tempId = `optimistic-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
@@ -95,7 +98,7 @@ export default function CustomerChat() {
     syncVersionRef.current += 1;
 
     try {
-      const res = await api.sendChatMessage(targetConvId, text);
+      const res = await api.sendChatMessage(targetConvId, text, targetChatToken);
       if (activeConvRef.current !== targetConvId) return;
       if (res.messages?.length) {
         setMessages((prev) => [

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.agent.dates import resolve_reattempt_date
 from app.agent.llm import analyze_customer_turn
 from app.agent.safety import (
+    OptOutBlockedError,
     enforce_egress_opt_out,
     has_forbidden_promise,
     is_abusive_message,
@@ -28,11 +29,12 @@ from app.agent.templates import (
 from app.config import settings
 from app.models import Conversation, Message, PiiVault, Shipment, utc_now
 from app.services.brands import get_brand_config
-from app.tms.client import TmsClient, get_tms_client, hash_api_key
+from app.tms.client import TmsClient, get_tms_client, get_tms_client_by_hash, hash_api_key
 from app.tms.outbox import execute_tms_write, log_timeline
 
 
 _CONVERSATION_LOCKS: dict[str, asyncio.Lock] = {}
+_CLIENT_BY_CONV: dict[str, TmsClient] = {}
 
 
 def get_conversation_lock(conversation_id: str) -> asyncio.Lock:
@@ -112,7 +114,11 @@ async def start_conversation(
     address = ndr.get("address") or {}
 
     shipment = db.query(Shipment).filter_by(awb=awb).first()
-    if not shipment:
+    if shipment:
+        if shipment.tenant_key_hash != key_hash:
+            raise PermissionError(f"Shipment {awb} belongs to another tenant")
+        enforce_egress_opt_out(shipment)
+    else:
         shipment = Shipment(
             awb=awb,
             ndr_id=ndr_id,
@@ -143,6 +149,33 @@ async def start_conversation(
 
     lang = resolve_initial_language(shipment.preferred_language, shipment.city)
     conv_id = f"conv_{uuid.uuid4().hex[:12]}"
+
+    # Retire any prior non-terminal conversations for this AWB so Ops never loses a taken-over thread
+    active_prev = (
+        db.query(Conversation)
+        .filter(
+            Conversation.awb == awb,
+            ~Conversation.state.in_(("RESOLVED", "OPTED_OUT", "CLOSED_POLITELY", "SUPERSEDED")),
+        )
+        .all()
+    )
+    for prev in active_prev:
+        async with get_conversation_lock(prev.id):
+            db.refresh(prev)
+            if prev.state not in ("RESOLVED", "OPTED_OUT", "CLOSED_POLITELY", "SUPERSEDED"):
+                prev.state = "SUPERSEDED"
+                prev.mode = "bot"
+                prev.assigned_agent = None
+                prev.resolved_at = utc_now()
+                log_timeline(
+                    db,
+                    awb,
+                    "conversation_superseded",
+                    {"superseded_conversation_id": prev.id, "replaced_by": conv_id},
+                    prev.id,
+                )
+    shipment.status = "OUTREACH_SENT"
+
     conv = Conversation(
         id=conv_id,
         awb=awb,
@@ -151,6 +184,7 @@ async def start_conversation(
         language=lang,
         next_reminder_at=datetime.now(timezone.utc) + timedelta(seconds=settings.reminder_delay_seconds),
     )
+    _CLIENT_BY_CONV[conv_id] = client
     db.add(conv)
     log_timeline(db, awb, "ndr_ingested", {"ndr_id": ndr_id, "reason_code": shipment.reason_code}, conv_id)
     db.commit()
@@ -183,6 +217,11 @@ async def handle_customer_turn(
         raise ValueError(f"Conversation {conversation_id} not found")
 
     shipment = db.query(Shipment).filter_by(awb=conv.awb).first()
+    if tms_client is None:
+        tms_client = _CLIENT_BY_CONV.get(conversation_id) or get_tms_client_by_hash(conv.tenant_key_hash)
+        if tms_client is None and settings.tms_api_key and hash_api_key(settings.tms_api_key) != conv.tenant_key_hash:
+            raise PermissionError(f"TMS credential mismatch for conversation {conversation_id}")
+
     vault_map = _get_vault_map(db, shipment.awb)
     brand_cfg = get_brand_config(db, shipment.brand)
 
@@ -197,8 +236,8 @@ async def handle_customer_turn(
         db.refresh(conv)
         db.refresh(shipment)
 
-        # 1. Already Opted-Out: silent block
-        if shipment.opt_out or conv.state == "OPTED_OUT":
+        # 1. Already Opted-Out or Superseded: silent block
+        if shipment.opt_out or conv.state in ("OPTED_OUT", "SUPERSEDED"):
             return {"messages": []}
 
         # 2. Deterministic Pre-Guard: STOP / Opt-Out (MUST fire even during human takeover)
@@ -241,8 +280,8 @@ async def handle_customer_turn(
         db.refresh(conv)
         db.refresh(shipment)
 
-        # Re-check takeover/opt-out after in-flight LLM call returns
-        if shipment.opt_out or conv.state == "OPTED_OUT":
+        # Re-check takeover/opt-out/superseded after in-flight LLM call returns
+        if shipment.opt_out or conv.state in ("OPTED_OUT", "SUPERSEDED"):
             return {"messages": []}
         if conv.mode == "human" or conv.state == "HUMAN_TAKEOVER":
             return {"messages": []}

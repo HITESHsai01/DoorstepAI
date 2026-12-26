@@ -11,6 +11,8 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     groq_api_key: str = ""
     ops_api_key: str = ""
+    chat_api_key: str = ""
+    chat_token_secret: str = ""
 
     reminder_delay_seconds: int = 900
 

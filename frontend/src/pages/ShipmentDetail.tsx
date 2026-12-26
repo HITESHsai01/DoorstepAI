@@ -9,6 +9,7 @@ interface Props {
 export default function ShipmentDetail({ awb, onBack }: Props) {
   const [data, setData] = useState<any>(null);
   const [replyText, setReplyText] = useState('');
+  const [replySending, setReplySending] = useState(false);
   const [voiceResult, setVoiceResult] = useState<any>(null);
   const [pollError, setPollError] = useState('');
   const [actionError, setActionError] = useState('');
@@ -72,14 +73,19 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
 
   const handleOpsSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!replyText.trim() || !conversation) return;
+    const submitted = replyText.trim();
+    if (!submitted || !conversation || replySending) return;
+    const rawDraft = replyText;
     setActionError('');
+    setReplySending(true);
     try {
-      await api.opsReply(conversation.id, replyText.trim());
-      setReplyText('');
+      await api.opsReply(conversation.id, submitted);
+      setReplyText((current) => (current === rawDraft ? '' : current));
       await load();
     } catch (err: any) {
       setActionError(err.message || 'Failed to send manual reply');
+    } finally {
+      setReplySending(false);
     }
   };
 
@@ -200,10 +206,10 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
             />
             <button
               type="submit"
-              disabled={shipment.opt_out}
+              disabled={shipment.opt_out || replySending}
               className="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-700 disabled:opacity-40"
             >
-              Send
+              {replySending ? 'Sending...' : 'Send'}
             </button>
           </form>
         </div>

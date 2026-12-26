@@ -406,3 +406,191 @@ def test_tamil_anytime_regex_does_not_match_bare_when():
         res_any = _heuristic_fallback(phrase, "COLLECTING", "ta")
         assert res_any.intent == "reattempt"
         assert res_any.slots.slot in ("morning", "afternoon", "evening")
+
+
+def test_chat_token_ownership_and_fail_closed_in_production(monkeypatch):
+    from app.api import chat_routes
+
+    monkeypatch.setenv("EVAL_OFFLINE", "1")
+    Session = _make_db_factory(shared=True)
+
+    def override_get_db():
+        db = Session()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    writes = []
+    mock_tms = _mock_tms(writes)
+    monkeypatch.setattr(chat_routes, "get_tms_client", lambda *_a, **_kw: mock_tms)
+    monkeypatch.setattr(eval_routes, "get_tms_client", lambda *_a, **_kw: mock_tms)
+    monkeypatch.setattr(orchestrator, "get_tms_client", lambda *_a, **_kw: mock_tms)
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        client = TestClient(app)
+
+        # Start chat in development -> receives signed chat_token
+        started = client.post("/api/chat/start", json={"awb": "DLV-REV-1"})
+        assert started.status_code == 200
+        body = started.json()
+        cid = body["conversation_id"]
+        token = body["chat_token"]
+        assert token
+
+        # Missing or wrong token must be rejected on read and write
+        assert client.get(f"/api/chat/{cid}/messages").status_code == 401
+        assert client.post(f"/api/chat/{cid}/messages", json={"text": "hi"}).status_code == 401
+        assert client.get(f"/api/chat/{cid}/messages", headers={"X-Chat-Token": "forged"}).status_code == 403
+        assert client.post(f"/api/chat/{cid}/messages", json={"text": "hi"}, headers={"X-Chat-Token": "forged"}).status_code == 403
+
+        # Valid token succeeds
+        assert client.get(f"/api/chat/{cid}/messages", headers={"X-Chat-Token": token}).status_code == 200
+        assert client.post(
+            f"/api/chat/{cid}/messages",
+            json={"text": "deliver tomorrow morning"},
+            headers={"X-Chat-Token": token},
+        ).status_code == 200
+
+        # Eval-created conversation cannot be accessed via /api/chat/* without a chat token
+        ev = client.post("/api/eval/conversations", json={"awb": "DLV-REV-1", "tms_api_key": "eval_key"})
+        assert ev.status_code == 200
+        ev_cid = ev.json()["conversation_id"]
+        assert client.get(f"/api/chat/{ev_cid}/messages").status_code == 401
+        assert client.get(f"/api/chat/{ev_cid}/messages", headers={"X-Chat-Token": token}).status_code == 403
+
+        # Production fail-closed check when keys are unset
+        monkeypatch.setattr(settings, "app_env", "production")
+        monkeypatch.setattr(settings, "ops_api_key", "")
+        monkeypatch.setattr(settings, "chat_api_key", "")
+        assert client.get("/api/ops/kpis").status_code == 401
+        assert client.post("/api/chat/start", json={"awb": "DLV-REV-1"}).status_code == 401
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_starting_second_chat_retires_prior_active_and_taken_over_thread(monkeypatch):
+    from app.api import chat_routes
+
+    monkeypatch.setenv("EVAL_OFFLINE", "1")
+    Session = _make_db_factory(shared=True)
+
+    def override_get_db():
+        db = Session()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    writes = []
+    mock_tms = _mock_tms(writes)
+    monkeypatch.setattr(chat_routes, "get_tms_client", lambda *_a, **_kw: mock_tms)
+    monkeypatch.setattr(orchestrator, "get_tms_client", lambda *_a, **_kw: mock_tms)
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        client = TestClient(app)
+
+        s1 = client.post("/api/chat/start", json={"awb": "DLV-REV-1"}).json()
+        cid1, tok1 = s1["conversation_id"], s1["chat_token"]
+
+        # Ops takes over conv 1
+        assert client.post(f"/api/ops/conversations/{cid1}/takeover", json={"agent_name": "Ops1"}).status_code == 200
+
+        # Starting a second chat for the same AWB retires conv 1 cleanly
+        s2 = client.post("/api/chat/start", json={"awb": "DLV-REV-1"}).json()
+        cid2 = s2["conversation_id"]
+        assert cid2 != cid1
+
+        db = Session()
+        try:
+            c1 = db.query(Conversation).filter_by(id=cid1).first()
+            c2 = db.query(Conversation).filter_by(id=cid2).first()
+            assert c1.state == "SUPERSEDED"
+            assert c1.mode == "bot"
+            assert c1.assigned_agent is None
+            assert c2.state == "OUTREACH_SENT"
+        finally:
+            db.close()
+
+        # Both customer writes and ops mutations on superseded conv 1 are blocked with 409
+        assert client.post(
+            f"/api/chat/{cid1}/messages",
+            json={"text": "hello?"},
+            headers={"X-Chat-Token": tok1},
+        ).status_code == 409
+        assert client.post(
+            f"/api/ops/conversations/{cid1}/reply",
+            json={"text": "hello", "agent_name": "Ops1"},
+        ).status_code == 409
+        assert client.post(f"/api/ops/conversations/{cid1}/release").status_code == 409
+
+        detail = client.get("/api/ops/shipments/DLV-REV-1").json()
+        assert detail["conversation"]["id"] == cid2
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_conversation_preserves_bound_tms_credential_on_turn(monkeypatch):
+    from app.tms import client as tms_client_mod
+
+    monkeypatch.setenv("EVAL_OFFLINE", "1")
+    Session = _make_db_factory()
+    db = Session()
+
+    default_writes = []
+    eval_writes = []
+
+    def make_client(key: str, sink: list):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/ndr":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "ndr_id": "NDR-TEN-1",
+                                "awb": "DLV-TEN-1",
+                                "brand": "boAt",
+                                "reason_code": "CUSTOMER_NOT_REACHABLE",
+                                "cod_amount": 500,
+                                "customer": {"name": "Neha", "phone": "9876543210", "preferred_language": "en"},
+                                "address": {"line1": "10 Park St", "city": "Mumbai", "pincode": "400001"},
+                            }
+                        ]
+                    },
+                )
+            if request.method == "POST":
+                sink.append((key, request.url.path))
+                return httpx.Response(200, json={"ok": True})
+            return httpx.Response(404)
+
+        return TmsClient(api_key=key, base_url="https://mock.tms", transport=httpx.MockTransport(handler))
+
+    orig_clients = dict(tms_client_mod._CLIENTS)
+    try:
+        tms_client_mod._CLIENTS.clear()
+        default_client = make_client("default_key_abc", default_writes)
+        eval_client = make_client("eval_key_xyz", eval_writes)
+        tms_client_mod._CLIENTS[default_client.key_hash] = default_client
+        tms_client_mod._CLIENTS[eval_client.key_hash] = eval_client
+
+        monkeypatch.setattr(settings, "tms_api_key", "default_key_abc")
+
+        start = asyncio.run(start_conversation(db, awb="DLV-TEN-1", tms_api_key="eval_key_xyz"))
+        cid = start["conversation_id"]
+
+        # Calling handle_customer_turn without explicit tms_client must still use eval_key_xyz, not default_key_abc
+        asyncio.run(handle_customer_turn(db, conversation_id=cid, text="STOP"))
+        assert eval_writes == [("eval_key_xyz", "/v1/shipments/DLV-TEN-1/opt-out")]
+        assert default_writes == []
+
+        # If bound client is missing and default key belongs to another tenant, refuse to fall back
+        orchestrator._CLIENT_BY_CONV.pop(cid, None)
+        tms_client_mod._CLIENTS.pop(eval_client.key_hash, None)
+        with pytest.raises(PermissionError):
+            asyncio.run(handle_customer_turn(db, conversation_id=cid, text="hello"))
+    finally:
+        tms_client_mod._CLIENTS.clear()
+        tms_client_mod._CLIENTS.update(orig_clients)
