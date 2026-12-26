@@ -109,3 +109,10 @@ SAFE_REDIRECT_REPLIES = {
     "hi": "मैं केवल आपकी डिलीवरी में मदद कर सकता हूँ—क्या आप डिलीवरी रीशेड्यूल, पता अपडेट, प्रीपेड स्विच या ऑर्डर कैंसल करना चाहेंगे?",
     "ta": "உங்கள் டெலிவரி தொடர்பாக மட்டுமே என்னால் உதவ முடியும்—மறுமுயற்சி, முகவரி மாற்றம், ப்ரீபெய்டு மாற்றம் அல்லது ஆர்டர் ரத்து செய்ய வேண்டுமா?",
 }
+
+REMINDER_REPLIES = {
+    "en": "Hi [NAME], just a quick reminder about your {brand} COD order. Reply here to schedule a delivery re-attempt, update your address, switch to prepaid, or cancel.",
+    "hinglish": "Hi [NAME], aapke {brand} COD order ke baare mein ek reminder hai. Re-attempt schedule karne, address update karne, prepaid switch karne, ya cancel karne ke liye yahan reply karein.",
+    "hi": "नमस्ते [NAME], आपके {brand} COD ऑर्डर के लिए एक रिमाइंडर है। डिलीवरी रीशेड्यूल, पता अपडेट, प्रीपेड स्विच या कैंसल करने के लिए कृपया यहाँ जवाब दें।",
+    "ta": "வணக்கம் [NAME], உங்கள் {brand} COD ஆர்டர் குறித்த நினைவூட்டல். மறுமுயற்சி, முகவரி மாற்றம், ப்ரீபெய்டு மாற்றம் அல்லது ரத்து செய்ய இங்கே பதிலளிக்கவும்.",
+}

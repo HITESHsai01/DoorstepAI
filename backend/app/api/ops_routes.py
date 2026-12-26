@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import hmac
 from typing import Optional
 
@@ -62,6 +63,16 @@ def get_kpis(db: Session = Depends(get_db)):
     opted_out = sum(1 for c in latest_convs if c.state == "OPTED_OUT")
     total_cost_inr = sum(float(c.llm_cost_inr or 0.0) for c in convs)
 
+    def _as_utc(dt: datetime) -> datetime:
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+    resolve_minutes = [
+        max(0.0, (_as_utc(c.resolved_at) - _as_utc(c.created_at)).total_seconds() / 60.0)
+        for c in latest_convs
+        if c.state == "RESOLVED" and c.created_at is not None and c.resolved_at is not None
+    ]
+    avg_resolve_minutes = round(sum(resolve_minutes) / len(resolve_minutes), 1) if resolve_minutes else None
+
     return {
         "total_contacted": total,
         "rescued_count": rescued,
@@ -71,6 +82,7 @@ def get_kpis(db: Session = Depends(get_db)):
         "opted_out_count": opted_out,
         "est_freight_saved_inr": rescued * 175,  # avg ₹150-₹200 RTO freight saved
         "cost_per_rescued_inr": round((total_cost_inr / rescued), 4) if rescued else 0.0,
+        "avg_resolve_minutes": avg_resolve_minutes,
     }
 
 

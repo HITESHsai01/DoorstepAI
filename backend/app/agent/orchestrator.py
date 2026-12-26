@@ -2,12 +2,12 @@ import asyncio
 import random
 import re
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
-from app.agent.dates import extract_explicit_weekday, resolve_reattempt_date
+from app.agent.dates import extract_explicit_weekday, resolve_reattempt_date, today_ist
 from app.agent.llm import analyze_customer_turn
 from app.agent.safety import (
     OptOutBlockedError,
@@ -64,6 +64,40 @@ def get_conversation_lock(conversation_id: str) -> asyncio.Lock:
 def _get_vault_map(db: Session, awb: str) -> dict:
     vault = db.query(PiiVault).filter_by(awb=awb).first()
     return vault.token_map_json if vault and vault.token_map_json else {}
+
+
+def _format_readable_date(iso_or_date: str | date) -> str:
+    d = date.fromisoformat(iso_or_date) if isinstance(iso_or_date, str) else iso_or_date
+    return f"{d.strftime('%a')}, {d.day} {d.strftime('%b')}"
+
+
+def _latest_valid_reattempt_date() -> date:
+    latest = today_ist() + timedelta(days=3)
+    if latest.weekday() == 6:
+        latest -= timedelta(days=1)
+    return latest
+
+
+def _sunday_no_slot_reply(lang: str, suggested_iso: str) -> str:
+    readable = _format_readable_date(suggested_iso)
+    templates = {
+        "en": f"We don't deliver on Sundays. Would {readable} work instead? Please also share your preferred slot (morning, afternoon, or evening).",
+        "hinglish": f"Hum Sunday ko delivery nahi karte hain. Kya {readable} chalega? Kripya apna preferred slot (morning, afternoon, ya evening) bhi batayein.",
+        "hi": f"हम रविवार को डिलीवरी नहीं करते हैं। क्या {readable} सही रहेगा? कृपया अपना पसंदीदा समय (सुबह, दोपहर, या शाम) भी बताएं।",
+        "ta": f"ஞாயிற்றுக்கிழமைகளில் டெலிவரி இல்லை. {readable} அன்று டெலிவரி செய்யலாமா? தயவுசெய்து உங்கள் விருப்ப நேரத்தையும் (காலை, மதியம் அல்லது மாலை) தெரிவிக்கவும்.",
+    }
+    return templates.get(lang, templates["en"])
+
+
+def _out_of_window_reply(lang: str) -> str:
+    latest_readable = _format_readable_date(_latest_valid_reattempt_date())
+    templates = {
+        "en": f"We can only schedule delivery up to {latest_readable}. Could someone else receive it by {latest_readable}, or would you like to share another delivery address?",
+        "hinglish": f"Hum delivery sirf {latest_readable} tak hi schedule kar sakte hain. Kya {latest_readable} tak koi aur order receive kar sakta hai, ya aap koi doosra delivery address share karna chahenge?",
+        "hi": f"हम डिलीवरी केवल {latest_readable} तक ही शेड्यूल कर सकते हैं। क्या {latest_readable} तक कोई और ऑर्डर रिसीव कर सकता है, या आप कोई दूसरा डिलीवरी पता साझा करना चाहेंगे?",
+        "ta": f"டெலிவரியை {latest_readable} வரை மட்டுமே திட்டமிட முடியும். {latest_readable}-க்குள் வேறு யாராவது ஆர்டரைப் பெற முடியுமா, அல்லது வேறு டெலிவரி முகவரியைப் பகிர விரும்புகிறீர்களா?",
+    }
+    return templates.get(lang, templates["en"])
 
 
 def _confirm_prompt(lang: str, action: str, details: str) -> str:
@@ -431,10 +465,10 @@ async def handle_customer_turn(
                         "reattempt",
                         f"we don't deliver on Sundays, re-attempt {shipment.brand} order on {date_info['suggested_date']} ({slot} slot) instead",
                     )
-                elif date_info["reason"] == "sunday_not_allowed":
-                    reply = f"We don't deliver on Sundays. Would {date_info['suggested_date']} work instead? Please also confirm your preferred slot (morning/afternoon/evening)."
+                elif date_info["reason"] == "sunday_not_allowed" and date_info["suggested_date"]:
+                    reply = _sunday_no_slot_reply(conv.language, date_info["suggested_date"])
                 else:
-                    reply = f"Please pick a delivery date between today and the next 3 days (Mon–Sat), such as {date_info['suggested_date']}."
+                    reply = _out_of_window_reply(conv.language)
                 sent = _save_bot_message(db, conv, shipment, reply, vault_map)
                 return {"messages": [{"text": sent}]}
 

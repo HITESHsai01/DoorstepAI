@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from app.api.ops_routes import router as ops_router
 from app.api.voice_routes import router as voice_router
 from app.config import settings
 from app.db import SessionLocal, init_db
+from app.services.background import background_worker_loop
 from app.services.brands import seed_brand_configs
 
 
@@ -23,7 +25,12 @@ async def lifespan(_app: FastAPI):
         seed_brand_configs(db)
     finally:
         db.close()
-    yield
+    bg_task = asyncio.create_task(background_worker_loop())
+    try:
+        yield
+    finally:
+        bg_task.cancel()
+        await asyncio.gather(bg_task, return_exceptions=True)
 
 
 app = FastAPI(title="Doorstep AI - NDR Rescue", version="0.1.0", lifespan=lifespan)

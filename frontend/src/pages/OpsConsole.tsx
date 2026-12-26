@@ -109,12 +109,17 @@ export default function OpsConsole({ onSelectAwb }: Props) {
       )}
 
       {/* KPI Header */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+      <div className="grid grid-cols-2 md:grid-cols-6 gap-4">
         <KpiCard label="Contacted NDRs" value={kpis?.total_contacted ?? 0} />
         <KpiCard label="Rescued" value={`${kpis?.rescued_count ?? 0} (${kpis?.rescue_rate_pct ?? 0}%)`} accent="text-emerald-600" />
         <KpiCard label="Est. Freight Saved" value={`₹${kpis?.est_freight_saved_inr ?? 0}`} accent="text-emerald-600" />
         <KpiCard label="Escalated / Human" value={kpis?.escalated_count ?? 0} accent="text-amber-600" />
         <KpiCard label="AI Cost / Rescued" value={`₹${(kpis?.cost_per_rescued_inr ?? 0).toFixed(4)}`} sub="Target ≤ ₹10" />
+        <KpiCard
+          label="Avg Resolve Time"
+          value={kpis?.avg_resolve_minutes != null ? `${kpis.avg_resolve_minutes}m` : '—'}
+          sub="Target < 120m"
+        />
       </div>
 
       {/* Filter Bar */}
