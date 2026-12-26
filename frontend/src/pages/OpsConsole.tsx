@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 
 interface Props {
@@ -21,26 +21,33 @@ export default function OpsConsole({ onSelectAwb }: Props) {
   const [items, setItems] = useState<any[]>([]);
   const [reasonFilter, setReasonFilter] = useState('');
   const [error, setError] = useState('');
+  const requestIdRef = useRef(0);
 
-  const load = async () => {
+  const load = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
     try {
       const [k, s] = await Promise.all([
         api.getKpis(),
         api.listShipments({ reason_code: reasonFilter || undefined }),
       ]);
+      if (requestId !== requestIdRef.current) return;
       setKpis(k);
       setItems(s.items);
       setError('');
     } catch (e: any) {
+      if (requestId !== requestIdRef.current) return;
       setError(e.message || 'Failed to reach backend');
     }
-  };
+  }, [reasonFilter]);
 
   useEffect(() => {
     load();
     const id = setInterval(load, 4000);
-    return () => clearInterval(id);
-  }, [reasonFilter]);
+    return () => {
+      requestIdRef.current += 1;
+      clearInterval(id);
+    };
+  }, [load]);
 
   return (
     <div className="space-y-6">
@@ -77,7 +84,8 @@ export default function OpsConsole({ onSelectAwb }: Props) {
           </select>
         </div>
         <button
-          onClick={load}
+          type="button"
+          onClick={() => load()}
           className="px-3 py-1.5 text-sm font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-700"
         >
           Refresh
@@ -113,7 +121,18 @@ export default function OpsConsole({ onSelectAwb }: Props) {
                   onClick={() => onSelectAwb(item.awb)}
                   className="hover:bg-slate-50 cursor-pointer transition"
                 >
-                  <td className="px-4 py-3 font-mono font-semibold text-indigo-600">{item.awb}</td>
+                  <td className="px-4 py-3 font-mono font-semibold text-indigo-600">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectAwb(item.awb);
+                      }}
+                      className="text-left hover:underline focus:outline-none focus:underline focus:ring-2 focus:ring-indigo-500 rounded"
+                    >
+                      {item.awb}
+                    </button>
+                  </td>
                   <td className="px-4 py-3">{item.brand}</td>
                   <td className="px-4 py-3 text-xs text-slate-600">{item.reason_code}</td>
                   <td className="px-4 py-3">₹{Math.round(item.cod_amount || 0)}</td>

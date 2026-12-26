@@ -10,6 +10,7 @@ class Settings(BaseSettings):
 
     gemini_api_key: str = ""
     groq_api_key: str = ""
+    ops_api_key: str = ""
 
     reminder_delay_seconds: int = 900
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 
 interface Props {
@@ -10,23 +10,48 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
   const [data, setData] = useState<any>(null);
   const [replyText, setReplyText] = useState('');
   const [voiceResult, setVoiceResult] = useState<any>(null);
-  const [error, setError] = useState('');
+  const [pollError, setPollError] = useState('');
+  const [actionError, setActionError] = useState('');
+  const requestIdRef = useRef(0);
 
-  const load = async () => {
+  const load = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
     try {
       const res = await api.getShipmentDetail(awb);
+      if (requestId !== requestIdRef.current) return;
       setData(res);
-      setError('');
+      setPollError('');
     } catch (e: any) {
-      setError(e.message);
+      if (requestId !== requestIdRef.current) return;
+      setPollError(e.message || `Failed to load shipment ${awb}`);
     }
-  };
+  }, [awb]);
 
   useEffect(() => {
     load();
     const id = setInterval(load, 3000);
-    return () => clearInterval(id);
-  }, [awb]);
+    return () => {
+      requestIdRef.current += 1;
+      clearInterval(id);
+    };
+  }, [load]);
+
+  if (!data && pollError) {
+    return (
+      <div className="space-y-4">
+        <button
+          type="button"
+          onClick={onBack}
+          className="px-3 py-1.5 text-sm rounded-lg border border-slate-300 bg-white hover:bg-slate-50"
+        >
+          ← Back to Queue
+        </button>
+        <div className="p-3 rounded-lg bg-rose-50 text-rose-700 text-sm border border-rose-200">
+          {pollError}
+        </div>
+      </div>
+    );
+  }
 
   if (!data) return <div className="text-sm text-slate-500">Loading shipment {awb}...</div>;
 
@@ -35,30 +60,37 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
 
   const handleTakeoverToggle = async () => {
     if (!conversation) return;
-    if (isHuman) await api.release(conversation.id);
-    else await api.takeover(conversation.id);
-    await load();
+    setActionError('');
+    try {
+      if (isHuman) await api.release(conversation.id);
+      else await api.takeover(conversation.id);
+      await load();
+    } catch (err: any) {
+      setActionError(err.message || 'Failed to update conversation mode');
+    }
   };
 
   const handleOpsSend = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!replyText.trim() || !conversation) return;
+    setActionError('');
     try {
       await api.opsReply(conversation.id, replyText.trim());
       setReplyText('');
       await load();
     } catch (err: any) {
-      setError(err.message);
+      setActionError(err.message || 'Failed to send manual reply');
     }
   };
 
   const handleVoice = async () => {
+    setActionError('');
     try {
       const res = await api.triggerVoice(awb);
       setVoiceResult(res);
       await load();
     } catch (err: any) {
-      setError(err.message);
+      setActionError(err.message || 'Failed to trigger voice fallback');
     }
   };
 
@@ -66,7 +98,11 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <button onClick={onBack} className="px-3 py-1.5 text-sm rounded-lg border border-slate-300 bg-white hover:bg-slate-50">
+          <button
+            type="button"
+            onClick={onBack}
+            className="px-3 py-1.5 text-sm rounded-lg border border-slate-300 bg-white hover:bg-slate-50"
+          >
             ← Back to Queue
           </button>
           <h2 className="text-lg font-bold font-mono">{shipment.awb}</h2>
@@ -77,6 +113,7 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
 
         <div className="flex items-center gap-2">
           <button
+            type="button"
             onClick={handleVoice}
             disabled={shipment.opt_out}
             className="px-3 py-1.5 text-sm font-medium rounded-lg bg-amber-500 text-white hover:bg-amber-600 disabled:opacity-40"
@@ -85,6 +122,7 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
           </button>
           {conversation && (
             <button
+              type="button"
               onClick={handleTakeoverToggle}
               className={`px-4 py-1.5 text-sm font-semibold rounded-lg text-white ${
                 isHuman ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-purple-600 hover:bg-purple-700'
@@ -96,7 +134,25 @@ export default function ShipmentDetail({ awb, onBack }: Props) {
         </div>
       </div>
 
-      {error && <div className="p-3 rounded-lg bg-rose-50 text-rose-700 text-sm border border-rose-200">{error}</div>}
+      {actionError && (
+        <div className="p-3 rounded-lg bg-rose-50 text-rose-700 text-sm border border-rose-200 flex items-center justify-between gap-2">
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError('')}
+            aria-label="Dismiss error"
+            className="text-rose-700 hover:text-rose-900 font-semibold px-1.5"
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {pollError && (
+        <div className="p-3 rounded-lg bg-amber-50 text-amber-800 text-sm border border-amber-200">
+          Refresh warning: {pollError}
+        </div>
+      )}
 
       {voiceResult && (
         <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-sm">

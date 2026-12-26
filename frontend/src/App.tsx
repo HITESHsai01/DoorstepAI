@@ -40,13 +40,15 @@ export default function App() {
       </header>
 
       <main className="max-w-6xl mx-auto p-6">
-        {tab === 'chat' ? (
+        <div className={tab === 'chat' ? '' : 'hidden'}>
           <CustomerChat />
-        ) : selectedAwb ? (
-          <ShipmentDetail awb={selectedAwb} onBack={() => setSelectedAwb(null)} />
-        ) : (
-          <OpsConsole onSelectAwb={(awb) => setSelectedAwb(awb)} />
-        )}
+        </div>
+        {tab === 'ops' &&
+          (selectedAwb ? (
+            <ShipmentDetail awb={selectedAwb} onBack={() => setSelectedAwb(null)} />
+          ) : (
+            <OpsConsole onSelectAwb={(awb) => setSelectedAwb(awb)} />
+          ))}
       </main>
     </div>
   );

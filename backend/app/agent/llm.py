@@ -110,7 +110,7 @@ def _heuristic_fallback(text: str, state: str, current_lang: str) -> LlmTurnOutp
         slots.slot = "afternoon"
     elif re.search(r"\b(evening|sham|shaam)\b|शाम|மாலை", low):
         slots.slot = "evening"
-    elif re.search(r"\b(anytime|any\s*time|any\s*slot|whenever|kabhi\s*bhi)\b|कभी भी|எப்போது", low):
+    elif re.search(r"\b(anytime|any\s*time|any\s*slot|whenever|kabhi\s*bhi)\b|कभी\s*भी|எப்போது\s*வேண்டுமானாலும்|எப்போதும்|எந்த\s*நேரமும்", low):
         slots.slot = random.choice(("morning", "afternoon", "evening"))
 
     if slots.day_offset is not None or slots.slot is not None:

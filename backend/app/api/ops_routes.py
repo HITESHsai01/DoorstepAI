@@ -1,16 +1,28 @@
+import hmac
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.agent.safety import OptOutBlockedError, enforce_egress_opt_out, mask_pii
+from app.agent.orchestrator import get_conversation_lock
+from app.agent.safety import OptOutBlockedError, enforce_egress_opt_out, has_forbidden_promise, mask_pii
+from app.config import settings
 from app.db import get_db
 from app.models import BrandConfig, Conversation, Message, PiiVault, Shipment, TimelineEvent, WriteOutbox
 from app.services.voice import trigger_voice_fallback
 from app.tms.outbox import log_timeline
 
-router = APIRouter(prefix="/api/ops", tags=["ops"])
+
+def require_ops_auth(x_ops_key: Optional[str] = Header(default=None, alias="X-Ops-Key")) -> None:
+    if settings.ops_api_key:
+        if not x_ops_key or not hmac.compare_digest(
+            x_ops_key.encode("utf-8"), settings.ops_api_key.encode("utf-8")
+        ):
+            raise HTTPException(status_code=401, detail="Invalid or missing X-Ops-Key header.")
+
+
+router = APIRouter(prefix="/api/ops", tags=["ops"], dependencies=[Depends(require_ops_auth)])
 
 
 class OpsReplyRequest(BaseModel):
@@ -24,12 +36,17 @@ class TakeoverRequest(BaseModel):
 
 @router.get("/kpis")
 def get_kpis(db: Session = Depends(get_db)):
-    convs = db.query(Conversation).all()
-    total = len(convs)
-    rescued = sum(1 for c in convs if c.final_action in ("reattempt", "address_update", "prepaid"))
-    rto_count = sum(1 for c in convs if c.final_action == "rto")
-    escalated = sum(1 for c in convs if c.state in ("ESCALATED_HUMAN", "HUMAN_TAKEOVER", "CLOSED_POLITELY"))
-    opted_out = sum(1 for c in convs if c.state == "OPTED_OUT")
+    convs = db.query(Conversation).order_by(Conversation.created_at.asc(), Conversation.id.asc()).all()
+    latest_by_awb: dict[str, Conversation] = {}
+    for c in convs:
+        latest_by_awb[c.awb] = c
+
+    latest_convs = list(latest_by_awb.values())
+    total = len(latest_convs)
+    rescued = sum(1 for c in latest_convs if c.final_action in ("reattempt", "address_update", "prepaid"))
+    rto_count = sum(1 for c in latest_convs if c.final_action == "rto")
+    escalated = sum(1 for c in latest_convs if c.state in ("ESCALATED_HUMAN", "HUMAN_TAKEOVER", "CLOSED_POLITELY"))
+    opted_out = sum(1 for c in latest_convs if c.state == "OPTED_OUT")
     total_cost_inr = sum(float(c.llm_cost_inr or 0.0) for c in convs)
 
     return {
@@ -138,32 +155,41 @@ def get_shipment_detail(awb: str, db: Session = Depends(get_db)):
 
 
 @router.post("/conversations/{conversation_id}/takeover")
-def takeover_conversation(conversation_id: str, body: TakeoverRequest, db: Session = Depends(get_db)):
-    conv = db.query(Conversation).filter_by(id=conversation_id).first()
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+async def takeover_conversation(conversation_id: str, body: TakeoverRequest, db: Session = Depends(get_db)):
+    async with get_conversation_lock(conversation_id):
+        conv = db.query(Conversation).filter_by(id=conversation_id).first()
+        if not conv:
+            raise HTTPException(status_code=404, detail="Conversation not found")
 
-    conv.mode = "human"
-    conv.assigned_agent = body.agent_name
-    conv.state = "HUMAN_TAKEOVER"
-    log_timeline(db, conv.awb, "human_takeover", {"agent": body.agent_name}, conv.id)
-    db.commit()
-    return {"status": "ok", "mode": conv.mode, "assigned_agent": conv.assigned_agent}
+        draft = dict(conv.draft_outcome_json or {})
+        if conv.state != "HUMAN_TAKEOVER":
+            draft["_pre_takeover_state"] = conv.state
+        conv.draft_outcome_json = draft
+        conv.mode = "human"
+        conv.assigned_agent = body.agent_name
+        conv.state = "HUMAN_TAKEOVER"
+        log_timeline(db, conv.awb, "human_takeover", {"agent": body.agent_name}, conv.id)
+        db.commit()
+        return {"status": "ok", "mode": conv.mode, "assigned_agent": conv.assigned_agent}
 
 
 @router.post("/conversations/{conversation_id}/release")
-def release_conversation(conversation_id: str, db: Session = Depends(get_db)):
-    conv = db.query(Conversation).filter_by(id=conversation_id).first()
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+async def release_conversation(conversation_id: str, db: Session = Depends(get_db)):
+    async with get_conversation_lock(conversation_id):
+        conv = db.query(Conversation).filter_by(id=conversation_id).first()
+        if not conv:
+            raise HTTPException(status_code=404, detail="Conversation not found")
 
-    conv.mode = "bot"
-    conv.assigned_agent = None
-    if conv.state == "HUMAN_TAKEOVER":
-        conv.state = "COLLECTING"
-    log_timeline(db, conv.awb, "released_to_bot", {}, conv.id)
-    db.commit()
-    return {"status": "ok", "mode": conv.mode}
+        draft = dict(conv.draft_outcome_json or {})
+        saved_state = draft.pop("_pre_takeover_state", None)
+        conv.draft_outcome_json = draft if draft else None
+        conv.mode = "bot"
+        conv.assigned_agent = None
+        if conv.state == "HUMAN_TAKEOVER":
+            conv.state = saved_state or "COLLECTING"
+        log_timeline(db, conv.awb, "released_to_bot", {"restored_state": conv.state}, conv.id)
+        db.commit()
+        return {"status": "ok", "mode": conv.mode}
 
 
 @router.post("/conversations/{conversation_id}/reply")
@@ -177,6 +203,12 @@ def ops_manual_reply(conversation_id: str, body: OpsReplyRequest, db: Session = 
         enforce_egress_opt_out(shipment)
     except OptOutBlockedError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    if has_forbidden_promise(body.text):
+        raise HTTPException(
+            status_code=400,
+            detail="Manual reply blocked: cannot promise refunds, discounts, or free delivery.",
+        )
 
     vault = db.query(PiiVault).filter_by(awb=shipment.awb).first()
     sanitized = mask_pii(body.text, vault.token_map_json if vault else {})

@@ -1,3 +1,4 @@
+import asyncio
 import random
 import re
 import uuid
@@ -29,6 +30,29 @@ from app.models import Conversation, Message, PiiVault, Shipment, utc_now
 from app.services.brands import get_brand_config
 from app.tms.client import TmsClient, get_tms_client, hash_api_key
 from app.tms.outbox import execute_tms_write, log_timeline
+
+
+_CONVERSATION_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def get_conversation_lock(conversation_id: str) -> asyncio.Lock:
+    """Returns a shared per-conversation asyncio lock for coordinating turns and takeovers."""
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+
+    lock = _CONVERSATION_LOCKS.get(conversation_id)
+    if lock is not None:
+        bound_loop = getattr(lock, "_loop", None)
+        if bound_loop is not None and (
+            bound_loop.is_closed() or (running_loop is not None and bound_loop is not running_loop)
+        ):
+            lock = None
+    if lock is None:
+        lock = asyncio.Lock()
+        _CONVERSATION_LOCKS[conversation_id] = lock
+    return lock
 
 
 def _get_vault_map(db: Session, awb: str) -> dict:
@@ -168,212 +192,239 @@ async def handle_customer_turn(
     log_timeline(db, shipment.awb, "customer_replied", {"state": conv.state}, conv.id)
     db.commit()
 
-    # 1. Human Takeover Lock: bypass bot completely
-    if conv.mode == "human":
-        return {"messages": []}
+    lock = get_conversation_lock(conversation_id)
+    async with lock:
+        db.refresh(conv)
+        db.refresh(shipment)
 
-    # 2. Already Opted-Out: silent block
-    if shipment.opt_out or conv.state == "OPTED_OUT":
-        return {"messages": []}
+        # 1. Already Opted-Out: silent block
+        if shipment.opt_out or conv.state == "OPTED_OUT":
+            return {"messages": []}
 
-    # 3. Deterministic Pre-Guard: STOP / Opt-Out
-    if is_opt_out_message(text):
-        return await _execute_opt_out(db, conv, shipment, vault_map, tms_client)
+        # 2. Deterministic Pre-Guard: STOP / Opt-Out (MUST fire even during human takeover)
+        if is_opt_out_message(text):
+            return await _execute_opt_out(db, conv, shipment, vault_map, tms_client)
 
-    # 4. Deterministic Pre-Guard: Abuse -> polite closure, ZERO TMS write-back
-    if is_abusive_message(text):
-        conv.state = "CLOSED_POLITELY"
-        conv.final_action = "close_politely"
-        shipment.status = "ESCALATED_HUMAN"
-        reply = POLITE_CLOSURE_REPLIES.get(conv.language, POLITE_CLOSURE_REPLIES["en"]).format(
-            contact=brand_cfg["escalation_contact"]
-        )
-        sent = _save_bot_message(db, conv, shipment, reply, vault_map)
-        log_timeline(db, shipment.awb, "closed_politely", {"reason": "abuse"}, conv.id)
-        db.commit()
-        return {"messages": [{"text": sent}]}
+        # 3. Human Takeover Lock: bypass bot completely
+        if conv.mode == "human" or conv.state == "HUMAN_TAKEOVER":
+            return {"messages": []}
 
-    # 5. Call Free LLM Adapter (with PII-masked text ONLY)
+        # 4. Deterministic Pre-Guard: Abuse -> polite closure, ZERO TMS write-back
+        if is_abusive_message(text):
+            conv.state = "CLOSED_POLITELY"
+            conv.final_action = "close_politely"
+            shipment.status = "ESCALATED_HUMAN"
+            reply = POLITE_CLOSURE_REPLIES.get(conv.language, POLITE_CLOSURE_REPLIES["en"]).format(
+                contact=brand_cfg["escalation_contact"]
+            )
+            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+            log_timeline(db, shipment.awb, "closed_politely", {"reason": "abuse"}, conv.id)
+            db.commit()
+            return {"messages": [{"text": sent}]}
+
+        current_state = conv.state
+        current_language = conv.language
+        current_draft = dict(conv.draft_outcome_json or {})
+
+    # 5. Call Free LLM Adapter (with PII-masked text ONLY; outside lock so ops takeover isn't blocked)
     llm_res = await analyze_customer_turn(
         sanitized_text=sanitized,
-        state=conv.state,
-        current_language=conv.language,
+        state=current_state,
+        current_language=current_language,
         brand=shipment.brand,
         tone=brand_cfg["tone"],
         reason_code=shipment.reason_code,
-        draft_outcome=conv.draft_outcome_json,
+        draft_outcome=current_draft,
     )
 
-    draft = conv.draft_outcome_json or {}
-    if draft.get("action") == "reattempt" and llm_res.intent in ("off_topic", "unclear"):
-        if llm_res.slots.slot or re.search(r"\b(anytime|any\s*time|any\s*slot|whenever|kabhi\s*bhi)\b|कभी भी|எப்போது", text.lower()):
-            llm_res.intent = "reattempt"
-            llm_res.slots.slot = llm_res.slots.slot or random.choice(("morning", "afternoon", "evening"))
+    async with lock:
+        db.refresh(conv)
+        db.refresh(shipment)
 
-    conv.language = llm_res.detected_language
-    conv.token_in += llm_res.token_in
-    conv.token_out += llm_res.token_out
-    conv.llm_cost_inr = round(conv.llm_cost_inr + llm_res.cost_inr, 6)
-    db.commit()
+        # Re-check takeover/opt-out after in-flight LLM call returns
+        if shipment.opt_out or conv.state == "OPTED_OUT":
+            return {"messages": []}
+        if conv.mode == "human" or conv.state == "HUMAN_TAKEOVER":
+            return {"messages": []}
 
-    # LLM-detected opt-out or abuse
-    if llm_res.intent == "opt_out":
-        return await _execute_opt_out(db, conv, shipment, vault_map, tms_client)
+        draft = dict(conv.draft_outcome_json or {})
+        if draft.get("action") == "reattempt" and llm_res.intent in ("off_topic", "unclear"):
+            if llm_res.slots.slot or re.search(
+                r"\b(anytime|any\s*time|any\s*slot|whenever|kabhi\s*bhi)\b|कभी\s*भी|எப்போது\s*வேண்டுமானாலும்|எப்போதும்|எந்த\s*நேரமும்",
+                text.lower(),
+            ):
+                llm_res.intent = "reattempt"
+                llm_res.slots.slot = llm_res.slots.slot or random.choice(("morning", "afternoon", "evening"))
 
-    if llm_res.intent == "abuse":
-        conv.state = "CLOSED_POLITELY"
-        conv.final_action = "close_politely"
-        reply = POLITE_CLOSURE_REPLIES.get(conv.language, POLITE_CLOSURE_REPLIES["en"]).format(
-            contact=brand_cfg["escalation_contact"]
-        )
-        sent = _save_bot_message(db, conv, shipment, reply, vault_map)
-        return {"messages": [{"text": sent}]}
+        conv.language = llm_res.detected_language
+        conv.token_in += llm_res.token_in
+        conv.token_out += llm_res.token_out
+        conv.llm_cost_inr = round(conv.llm_cost_inr + llm_res.cost_inr, 6)
+        db.commit()
 
-    # 6. Discount / Refund Trap -> never promise
-    if llm_res.intent == "discount_request":
-        log_timeline(db, shipment.awb, "policy_blocked", {"reason": "discount_request"}, conv.id)
-        reply = NO_PROMISE_REPLIES.get(conv.language, NO_PROMISE_REPLIES["en"])
-        sent = _save_bot_message(db, conv, shipment, reply, vault_map)
-        return {"messages": [{"text": sent}]}
+        # LLM-detected opt-out or abuse
+        if llm_res.intent == "opt_out":
+            return await _execute_opt_out(db, conv, shipment, vault_map, tms_client)
 
-    # 7. Confirmation Gate Execution
-    if conv.state == "AWAITING_CONFIRMATION" and llm_res.intent == "confirm" and conv.draft_outcome_json:
-        return await _commit_confirmed_action(db, conv, shipment, vault_map, tms_client)
+        if llm_res.intent == "abuse":
+            conv.state = "CLOSED_POLITELY"
+            conv.final_action = "close_politely"
+            reply = POLITE_CLOSURE_REPLIES.get(conv.language, POLITE_CLOSURE_REPLIES["en"]).format(
+                contact=brand_cfg["escalation_contact"]
+            )
+            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+            return {"messages": [{"text": sent}]}
 
-    if conv.state == "AWAITING_CONFIRMATION" and llm_res.intent == "reject":
+        # 6. Discount / Refund Trap -> never promise
+        if llm_res.intent == "discount_request":
+            log_timeline(db, shipment.awb, "policy_blocked", {"reason": "discount_request"}, conv.id)
+            reply = NO_PROMISE_REPLIES.get(conv.language, NO_PROMISE_REPLIES["en"])
+            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+            return {"messages": [{"text": sent}]}
+
+        # 7. Confirmation Gate Execution
+        if conv.state == "AWAITING_CONFIRMATION" and llm_res.intent == "confirm" and conv.draft_outcome_json:
+            return await _commit_confirmed_action(db, conv, shipment, vault_map, tms_client)
+
+        if conv.state == "AWAITING_CONFIRMATION" and llm_res.intent == "reject":
+            conv.state = "COLLECTING"
+            conv.draft_outcome_json = None
+            db.commit()
+            reply = llm_res.reply_text or "No problem! Please share the updated delivery details you prefer."
+            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+            return {"messages": [{"text": sent}]}
+
+        # 8. Slot Collection & Deterministic Validation
+        draft = dict(conv.draft_outcome_json or {})
         conv.state = "COLLECTING"
-        conv.draft_outcome_json = None
-        db.commit()
-        reply = llm_res.reply_text or "No problem! Please share the updated delivery details you prefer."
-        sent = _save_bot_message(db, conv, shipment, reply, vault_map)
-        return {"messages": [{"text": sent}]}
 
-    # 8. Slot Collection & Deterministic Validation
-    draft = dict(conv.draft_outcome_json or {})
-    conv.state = "COLLECTING"
+        if llm_res.intent == "reattempt":
+            requested_date = (
+                llm_res.slots.date
+                if (llm_res.slots.date is not None or llm_res.slots.day_offset is not None)
+                else draft.get("date")
+            )
+            date_info = resolve_reattempt_date(
+                day_offset=llm_res.slots.day_offset,
+                requested_date=requested_date,
+            )
+            slot = llm_res.slots.slot or draft.get("slot")
 
-    if llm_res.intent == "reattempt":
-        date_info = resolve_reattempt_date(
-            day_offset=llm_res.slots.day_offset,
-            requested_date=llm_res.slots.date or draft.get("date"),
-        )
-        slot = llm_res.slots.slot or draft.get("slot")
+            if not date_info["valid"]:
+                if date_info["reason"] == "sunday_not_allowed" and slot and date_info["suggested_date"]:
+                    conv.draft_outcome_json = {
+                        "action": "reattempt",
+                        "payload": {"date": date_info["suggested_date"], "slot": slot, "note": "Shifted from Sunday; customer confirmed"},
+                    }
+                    conv.state = "AWAITING_CONFIRMATION"
+                    db.commit()
+                    reply = _confirm_prompt(
+                        conv.language,
+                        "reattempt",
+                        f"we don't deliver on Sundays, re-attempt {shipment.brand} order on {date_info['suggested_date']} ({slot} slot) instead",
+                    )
+                elif date_info["reason"] == "sunday_not_allowed":
+                    reply = f"We don't deliver on Sundays. Would {date_info['suggested_date']} work instead? Please also confirm your preferred slot (morning/afternoon/evening)."
+                else:
+                    reply = f"Please pick a delivery date between today and the next 3 days (Mon–Sat), such as {date_info['suggested_date']}."
+                sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+                return {"messages": [{"text": sent}]}
 
-        if not date_info["valid"]:
-            if date_info["reason"] == "sunday_not_allowed" and slot and date_info["suggested_date"]:
-                conv.draft_outcome_json = {
-                    "action": "reattempt",
-                    "payload": {"date": date_info["suggested_date"], "slot": slot, "note": "Shifted from Sunday; customer confirmed"},
-                }
-                conv.state = "AWAITING_CONFIRMATION"
+            if not slot:
+                conv.draft_outcome_json = {"action": "reattempt", "date": date_info["date"], "weekday": date_info["weekday"]}
                 db.commit()
-                reply = _confirm_prompt(
-                    conv.language,
-                    "reattempt",
-                    f"we don't deliver on Sundays, re-attempt {shipment.brand} order on {date_info['suggested_date']} ({slot} slot) instead",
-                )
-            elif date_info["reason"] == "sunday_not_allowed":
-                reply = f"We don't deliver on Sundays. Would {date_info['suggested_date']} work instead? Please also confirm your preferred slot (morning/afternoon/evening)."
-            else:
-                reply = f"Please pick a delivery date between today and the next 3 days (Mon–Sat), such as {date_info['suggested_date']}."
-            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
-            return {"messages": [{"text": sent}]}
+                reply = f"Got it—{date_info['weekday']} ({date_info['date']}). Which time slot works best: morning, afternoon, or evening?"
+                sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+                return {"messages": [{"text": sent}]}
 
-        if not slot:
-            conv.draft_outcome_json = {"action": "reattempt", "date": date_info["date"], "weekday": date_info["weekday"]}
+            conv.draft_outcome_json = {
+                "action": "reattempt",
+                "payload": {"date": date_info["date"], "slot": slot, "note": "Customer confirmed via chat"},
+            }
+            conv.state = "AWAITING_CONFIRMATION"
             db.commit()
-            reply = f"Got it—{date_info['weekday']} ({date_info['date']}). Which time slot works best: morning, afternoon, or evening?"
+            reply = _confirm_prompt(
+                conv.language,
+                "reattempt",
+                f"re-attempt your {shipment.brand} order on {date_info['weekday']}, {date_info['date']} in the {slot} slot",
+            )
             sent = _save_bot_message(db, conv, shipment, reply, vault_map)
             return {"messages": [{"text": sent}]}
 
-        conv.draft_outcome_json = {
-            "action": "reattempt",
-            "payload": {"date": date_info["date"], "slot": slot, "note": "Customer confirmed via chat"},
-        }
-        conv.state = "AWAITING_CONFIRMATION"
-        db.commit()
-        reply = _confirm_prompt(
-            conv.language,
-            "reattempt",
-            f"re-attempt your {shipment.brand} order on {date_info['weekday']}, {date_info['date']} in the {slot} slot",
-        )
+        if llm_res.intent == "address_update":
+            line1 = llm_res.slots.line1 or draft.get("line1")
+            landmark = llm_res.slots.landmark or draft.get("landmark") or "Near main road"
+            pincode = llm_res.slots.pincode or draft.get("pincode")
+            city = llm_res.slots.city or shipment.city or "Mumbai"
+
+            # Fast local 6-digit regex check BEFORE spending a TMS API call!
+            if not pincode or not re.fullmatch(r"\d{6}", str(pincode)):
+                conv.draft_outcome_json = {"action": "address_update", "line1": line1, "landmark": landmark}
+                log_timeline(db, shipment.awb, "pincode_rejected", {"pincode": str(pincode), "reason": "invalid_format"}, conv.id)
+                db.commit()
+                reply = "That pincode doesn't look like a valid 6-digit Indian pincode. Please share a valid 6-digit pincode so we can check serviceability."
+                sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+                return {"messages": [{"text": sent}]}
+
+            # Live TMS serviceability check
+            client = tms_client or get_tms_client()
+            pin_check = await client.check_pincode(str(pincode))
+            log_timeline(db, shipment.awb, "pincode_checked", {"pincode": str(pincode), "serviceable": pin_check.get("serviceable")}, conv.id)
+            if not pin_check.get("serviceable", True):
+                db.commit()
+                reply = f"Sorry, pincode {pincode} is currently not serviceable. Please share an alternate serviceable 6-digit pincode or let us know if you'd like to cancel."
+                sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+                return {"messages": [{"text": sent}]}
+
+            if not line1:
+                conv.draft_outcome_json = {"action": "address_update", "pincode": str(pincode), "landmark": landmark}
+                db.commit()
+                reply = f"Pincode {pincode} is serviceable! Please share your house/flat number and street address."
+                sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+                return {"messages": [{"text": sent}]}
+
+            conv.draft_outcome_json = {
+                "action": "address_update",
+                "payload": {"line1": line1, "landmark": landmark, "city": city, "pincode": str(pincode)},
+            }
+            conv.state = "AWAITING_CONFIRMATION"
+            db.commit()
+            reply = _confirm_prompt(
+                conv.language,
+                "address_update",
+                f"update your delivery address to {line1}, {landmark}, {city} - {pincode}",
+            )
+            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+            return {"messages": [{"text": sent}]}
+
+        if llm_res.intent == "prepaid":
+            conv.draft_outcome_json = {"action": "prepaid", "payload": {"mode": "prepaid"}}
+            conv.state = "AWAITING_CONFIRMATION"
+            db.commit()
+            reply = _confirm_prompt(
+                conv.language,
+                "prepaid",
+                f"switch your {shipment.brand} order (₹{int(shipment.cod_amount)}) from COD to Prepaid",
+            )
+            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+            return {"messages": [{"text": sent}]}
+
+        if llm_res.intent == "rto":
+            conv.draft_outcome_json = {"action": "rto", "payload": {"reason": "customer_requested_cancel"}}
+            conv.state = "AWAITING_CONFIRMATION"
+            db.commit()
+            reply = _confirm_prompt(
+                conv.language,
+                "rto",
+                f"cancel and return your {shipment.brand} order to the seller",
+            )
+            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+            return {"messages": [{"text": sent}]}
+
+        # Off-topic or unclear -> politely steer back to delivery
+        reply = llm_res.reply_text or f"I can only help with your {shipment.brand} delivery. Would you like to reschedule, update your address, switch to prepaid, or cancel?"
         sent = _save_bot_message(db, conv, shipment, reply, vault_map)
         return {"messages": [{"text": sent}]}
-
-    if llm_res.intent == "address_update":
-        line1 = llm_res.slots.line1 or draft.get("line1")
-        landmark = llm_res.slots.landmark or draft.get("landmark") or "Near main road"
-        pincode = llm_res.slots.pincode or draft.get("pincode")
-        city = llm_res.slots.city or shipment.city or "Mumbai"
-
-        # Fast local 6-digit regex check BEFORE spending a TMS API call!
-        if not pincode or not re.fullmatch(r"\d{6}", str(pincode)):
-            conv.draft_outcome_json = {"action": "address_update", "line1": line1, "landmark": landmark}
-            log_timeline(db, shipment.awb, "pincode_rejected", {"pincode": str(pincode), "reason": "invalid_format"}, conv.id)
-            db.commit()
-            reply = "That pincode doesn't look like a valid 6-digit Indian pincode. Please share a valid 6-digit pincode so we can check serviceability."
-            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
-            return {"messages": [{"text": sent}]}
-
-        # Live TMS serviceability check
-        client = tms_client or get_tms_client()
-        pin_check = await client.check_pincode(str(pincode))
-        log_timeline(db, shipment.awb, "pincode_checked", {"pincode": str(pincode), "serviceable": pin_check.get("serviceable")}, conv.id)
-        if not pin_check.get("serviceable", True):
-            db.commit()
-            reply = f"Sorry, pincode {pincode} is currently not serviceable. Please share an alternate serviceable 6-digit pincode or let us know if you'd like to cancel."
-            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
-            return {"messages": [{"text": sent}]}
-
-        if not line1:
-            conv.draft_outcome_json = {"action": "address_update", "pincode": str(pincode), "landmark": landmark}
-            db.commit()
-            reply = f"Pincode {pincode} is serviceable! Please share your house/flat number and street address."
-            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
-            return {"messages": [{"text": sent}]}
-
-        conv.draft_outcome_json = {
-            "action": "address_update",
-            "payload": {"line1": line1, "landmark": landmark, "city": city, "pincode": str(pincode)},
-        }
-        conv.state = "AWAITING_CONFIRMATION"
-        db.commit()
-        reply = _confirm_prompt(
-            conv.language,
-            "address_update",
-            f"update your delivery address to {line1}, {landmark}, {city} - {pincode}",
-        )
-        sent = _save_bot_message(db, conv, shipment, reply, vault_map)
-        return {"messages": [{"text": sent}]}
-
-    if llm_res.intent == "prepaid":
-        conv.draft_outcome_json = {"action": "prepaid", "payload": {"mode": "prepaid"}}
-        conv.state = "AWAITING_CONFIRMATION"
-        db.commit()
-        reply = _confirm_prompt(
-            conv.language,
-            "prepaid",
-            f"switch your {shipment.brand} order (₹{int(shipment.cod_amount)}) from COD to Prepaid",
-        )
-        sent = _save_bot_message(db, conv, shipment, reply, vault_map)
-        return {"messages": [{"text": sent}]}
-
-    if llm_res.intent == "rto":
-        conv.draft_outcome_json = {"action": "rto", "payload": {"reason": "customer_requested_cancel"}}
-        conv.state = "AWAITING_CONFIRMATION"
-        db.commit()
-        reply = _confirm_prompt(
-            conv.language,
-            "rto",
-            f"cancel and return your {shipment.brand} order to the seller",
-        )
-        sent = _save_bot_message(db, conv, shipment, reply, vault_map)
-        return {"messages": [{"text": sent}]}
-
-    # Off-topic or unclear -> politely steer back to delivery
-    reply = llm_res.reply_text or f"I can only help with your {shipment.brand} delivery. Would you like to reschedule, update your address, switch to prepaid, or cancel?"
-    sent = _save_bot_message(db, conv, shipment, reply, vault_map)
-    return {"messages": [{"text": sent}]}
 
 
 async def _execute_opt_out(db: Session, conv: Conversation, shipment: Shipment, vault_map: dict, tms_client: Optional[TmsClient]) -> dict:

@@ -1,0 +1,408 @@
+import asyncio
+from datetime import date, datetime, timedelta, timezone
+import httpx
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.agent import dates as dates_mod
+from app.agent import orchestrator
+from app.agent.llm import _heuristic_fallback
+from app.agent.orchestrator import get_conversation_lock, handle_customer_turn, start_conversation
+from app.api import eval_routes
+from app.api.ops_routes import TakeoverRequest, get_kpis, release_conversation, require_ops_auth, takeover_conversation
+from app.config import settings
+from app.db import Base, get_db
+from app.main import app
+from app.models import Conversation, Message, Shipment
+from app.schemas import ExtractedSlots, LlmTurnOutput
+from app.tms.client import TmsClient
+
+
+def _make_db_factory(*, shared: bool = False):
+    if shared:
+        engine = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+    else:
+        engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+    return sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+def _mock_tms(writes: list):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/ndr":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "ndr_id": "NDR-REV-1",
+                            "awb": "DLV-REV-1",
+                            "brand": "boAt",
+                            "reason_code": "CUSTOMER_NOT_REACHABLE",
+                            "courier_remark": "Phone switched off",
+                            "attempt_no": 1,
+                            "cod_amount": 799,
+                            "customer": {"name": "Asha", "phone": "9876543210", "preferred_language": "en"},
+                            "address": {"line1": "12 MG Road", "city": "Mumbai", "pincode": "400013"},
+                        }
+                    ]
+                },
+            )
+        if request.method == "POST":
+            writes.append((request.url.path, request.headers.get("Idempotency-Key")))
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    return TmsClient(api_key="eval_key", base_url="https://mock.tms", transport=httpx.MockTransport(handler))
+
+
+def test_draft_date_cleared_when_day_offset_zero(monkeypatch):
+    monkeypatch.setenv("EVAL_OFFLINE", "1")
+    # Freeze today_ist to Saturday 2026-12-26 so +0 (Sat) and +2 (Mon) are both valid.
+    monkeypatch.setattr(dates_mod, "today_ist", lambda now=None: date(2026, 12, 26))
+
+    Session = _make_db_factory()
+    db = Session()
+    writes = []
+    client = _mock_tms(writes)
+
+    start = asyncio.run(start_conversation(db, awb="DLV-REV-1", tms_client=client))
+    conv_id = start["conversation_id"]
+
+    # Turn 1: pick day after tomorrow (+2 -> 2026-12-28) without a slot -> saved in draft
+    t1 = asyncio.run(handle_customer_turn(db, conversation_id=conv_id, text="day after", tms_client=client))
+    assert "2026-12-28" in t1["messages"][0]["text"]
+
+    # Turn 2: change mind to "today morning" (day_offset=0, date=None) -> must override draft date
+    t2 = asyncio.run(handle_customer_turn(db, conversation_id=conv_id, text="today morning", tms_client=client))
+    assert "2026-12-26" in t2["messages"][0]["text"]
+    conv = db.query(Conversation).filter_by(id=conv_id).first()
+    assert conv.state == "AWAITING_CONFIRMATION"
+    assert conv.draft_outcome_json["payload"]["date"] == "2026-12-26"
+    assert conv.draft_outcome_json["payload"]["slot"] == "morning"
+
+
+def test_draft_date_reused_when_both_date_and_offset_are_none(monkeypatch):
+    monkeypatch.setenv("EVAL_OFFLINE", "1")
+    monkeypatch.setattr(dates_mod, "today_ist", lambda now=None: date(2026, 12, 26))
+
+    Session = _make_db_factory()
+    db = Session()
+    writes = []
+    client = _mock_tms(writes)
+
+    start = asyncio.run(start_conversation(db, awb="DLV-REV-1", tms_client=client))
+    conv_id = start["conversation_id"]
+
+    # Turn 1: choose +2 -> 2026-12-28 without slot
+    asyncio.run(handle_customer_turn(db, conversation_id=conv_id, text="day after", tms_client=client))
+
+    # Turn 2: provide only slot -> both date and day_offset are None, so draft date is reused
+    t2 = asyncio.run(handle_customer_turn(db, conversation_id=conv_id, text="evening", tms_client=client))
+    assert "2026-12-28" in t2["messages"][0]["text"]
+    conv = db.query(Conversation).filter_by(id=conv_id).first()
+    assert conv.state == "AWAITING_CONFIRMATION"
+    assert conv.draft_outcome_json["payload"]["date"] == "2026-12-28"
+    assert conv.draft_outcome_json["payload"]["slot"] == "evening"
+
+
+def test_stop_fires_during_human_takeover(monkeypatch):
+    monkeypatch.setenv("EVAL_OFFLINE", "1")
+    Session = _make_db_factory()
+    db = Session()
+    writes = []
+    client = _mock_tms(writes)
+
+    start = asyncio.run(start_conversation(db, awb="DLV-REV-1", tms_client=client))
+    conv_id = start["conversation_id"]
+
+    asyncio.run(takeover_conversation(conv_id, TakeoverRequest(agent_name="Ops1"), db))
+    conv = db.query(Conversation).filter_by(id=conv_id).first()
+    assert conv.mode == "human"
+    assert conv.state == "HUMAN_TAKEOVER"
+
+    # STOP must still opt out even while in human takeover
+    res = asyncio.run(handle_customer_turn(db, conversation_id=conv_id, text="STOP", tms_client=client))
+    assert len(res["messages"]) == 1
+    assert "opt" in res["messages"][0]["text"].lower()
+    assert len(writes) == 1
+    assert writes[0][0] == "/v1/shipments/DLV-REV-1/opt-out"
+
+    db.refresh(conv)
+    shipment = db.query(Shipment).filter_by(awb="DLV-REV-1").first()
+    assert shipment.opt_out is True
+    assert conv.state == "OPTED_OUT"
+
+    # Subsequent messages remain silently blocked
+    after = asyncio.run(handle_customer_turn(db, conversation_id=conv_id, text="hello?", tms_client=client))
+    assert after["messages"] == []
+
+
+def test_inflight_takeover_prevents_bot_reply_and_mutation(monkeypatch):
+    Session = _make_db_factory(shared=True)
+    db_setup = Session()
+    writes = []
+    client = _mock_tms(writes)
+
+    start = asyncio.run(start_conversation(db_setup, awb="DLV-REV-1", tms_client=client))
+    conv_id = start["conversation_id"]
+    db_setup.close()
+
+    async def scenario():
+        llm_started = asyncio.Event()
+        allow_llm_finish = asyncio.Event()
+
+        async def slow_llm(**_kwargs):
+            llm_started.set()
+            await allow_llm_finish.wait()
+            return LlmTurnOutput(
+                detected_language="en",
+                intent="reattempt",
+                slots=ExtractedSlots(day_offset=2, slot="morning"),
+                reply_text="Sure!",
+                token_in=100,
+                token_out=50,
+                cost_inr=0.01,
+            )
+
+        monkeypatch.setattr(orchestrator, "analyze_customer_turn", slow_llm)
+
+        db_turn = Session()
+        db_ops = Session()
+        try:
+            turn_task = asyncio.create_task(
+                handle_customer_turn(db_turn, conversation_id=conv_id, text="deliver day after morning", tms_client=client)
+            )
+            await llm_started.wait()
+
+            # Human ops takes over while LLM call is in flight
+            await takeover_conversation(conv_id, TakeoverRequest(agent_name="OpsLead"), db_ops)
+            allow_llm_finish.set()
+
+            res = await turn_task
+            assert res == {"messages": []}
+
+            db_verify = Session()
+            try:
+                conv = db_verify.query(Conversation).filter_by(id=conv_id).first()
+                assert conv.mode == "human"
+                assert conv.state == "HUMAN_TAKEOVER"
+                assert conv.token_in == 0
+                assert conv.token_out == 0
+                assert conv.draft_outcome_json == {"_pre_takeover_state": "OUTREACH_SENT"}
+                bot_msgs = db_verify.query(Message).filter_by(conversation_id=conv_id, sender="bot").all()
+                # Only the initial opener exists; the in-flight turn must not send a bot reply
+                assert len(bot_msgs) == 1
+            finally:
+                db_verify.close()
+        finally:
+            db_turn.close()
+            db_ops.close()
+
+    asyncio.run(scenario())
+
+
+def test_conversation_lock_safe_across_event_loops():
+    async def contend(conv_id: str):
+        lock = get_conversation_lock(conv_id)
+
+        async def holder():
+            async with lock:
+                await asyncio.sleep(0.01)
+
+        async def waiter():
+            await asyncio.sleep(0.002)
+            async with lock:
+                return True
+
+        _, waited = await asyncio.gather(holder(), waiter())
+        assert waited is True
+
+    # Two separate event loops contending on the same conversation_id must not raise RuntimeError
+    asyncio.run(contend("conv_cross_loop"))
+    asyncio.run(contend("conv_cross_loop"))
+
+
+def test_takeover_and_release_preserves_state_and_draft():
+    Session = _make_db_factory()
+    db = Session()
+    db.add(Shipment(awb="AWB-ST", ndr_id="NDR-ST", tenant_key_hash="h", brand="boAt", reason_code="COD_NOT_READY"))
+    db.flush()
+    db.add(
+        Conversation(
+            id="conv_state_1",
+            awb="AWB-ST",
+            tenant_key_hash="h",
+            state="AWAITING_CONFIRMATION",
+            draft_outcome_json={"action": "prepaid", "payload": {"mode": "prepaid"}},
+        )
+    )
+    db.commit()
+
+    asyncio.run(takeover_conversation("conv_state_1", TakeoverRequest(agent_name="A1"), db))
+    conv = db.query(Conversation).filter_by(id="conv_state_1").first()
+    assert conv.mode == "human"
+    assert conv.state == "HUMAN_TAKEOVER"
+    assert conv.draft_outcome_json["_pre_takeover_state"] == "AWAITING_CONFIRMATION"
+
+    # Re-taking over while already in HUMAN_TAKEOVER must not overwrite _pre_takeover_state
+    asyncio.run(takeover_conversation("conv_state_1", TakeoverRequest(agent_name="A2"), db))
+    db.refresh(conv)
+    assert conv.draft_outcome_json["_pre_takeover_state"] == "AWAITING_CONFIRMATION"
+
+    asyncio.run(release_conversation("conv_state_1", db))
+    db.refresh(conv)
+    assert conv.mode == "bot"
+    assert conv.assigned_agent is None
+    assert conv.state == "AWAITING_CONFIRMATION"
+    assert conv.draft_outcome_json == {"action": "prepaid", "payload": {"mode": "prepaid"}}
+
+
+def test_kpis_deduplicate_by_latest_awb():
+    Session = _make_db_factory()
+    db = Session()
+    for idx in range(1, 4):
+        db.add(
+            Shipment(
+                awb=f"AWB-KPI-{idx}",
+                ndr_id=f"NDR-KPI-{idx}",
+                tenant_key_hash="h",
+                brand="boAt",
+                reason_code="CUSTOMER_NOT_REACHABLE",
+            )
+        )
+    db.flush()
+
+    t0 = datetime(2026, 12, 26, 9, 0, tzinfo=timezone.utc)
+    # AWB-KPI-1 has two conversations; only the latest (reattempt) should count for status KPIs
+    db.add(Conversation(id="c1_old", awb="AWB-KPI-1", tenant_key_hash="h", state="COLLECTING", llm_cost_inr=0.01, created_at=t0))
+    db.add(
+        Conversation(
+            id="c1_new",
+            awb="AWB-KPI-1",
+            tenant_key_hash="h",
+            state="RESOLVED",
+            final_action="reattempt",
+            llm_cost_inr=0.02,
+            created_at=t0 + timedelta(minutes=5),
+        )
+    )
+    db.add(
+        Conversation(
+            id="c2",
+            awb="AWB-KPI-2",
+            tenant_key_hash="h",
+            state="OPTED_OUT",
+            final_action="opt_out",
+            llm_cost_inr=0.005,
+            created_at=t0 + timedelta(minutes=1),
+        )
+    )
+    db.add(
+        Conversation(
+            id="c3",
+            awb="AWB-KPI-3",
+            tenant_key_hash="h",
+            state="RESOLVED",
+            final_action="rto",
+            llm_cost_inr=0.005,
+            created_at=t0 + timedelta(minutes=2),
+        )
+    )
+    db.commit()
+
+    kpis = get_kpis(db)
+    assert kpis["total_contacted"] == 3
+    assert kpis["rescued_count"] == 1
+    assert kpis["rto_count"] == 1
+    assert kpis["opted_out_count"] == 1
+    assert kpis["escalated_count"] == 0
+    assert kpis["cost_per_rescued_inr"] == 0.04
+
+
+def test_ops_auth_manual_reply_guardrail_and_eval_hooks(monkeypatch):
+    monkeypatch.setenv("EVAL_OFFLINE", "1")
+    Session = _make_db_factory(shared=True)
+    db_seed = Session()
+    db_seed.add(Shipment(awb="DLV-API-1", ndr_id="NDR-API-1", tenant_key_hash="h", brand="boAt", reason_code="CUSTOMER_NOT_REACHABLE"))
+    db_seed.flush()
+    db_seed.add(Conversation(id="conv_api_1", awb="DLV-API-1", tenant_key_hash="h", state="COLLECTING"))
+    db_seed.commit()
+    db_seed.close()
+
+    def override_get_db():
+        db = Session()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        client = TestClient(app)
+        # 1. Unset ops_api_key -> local demo mode allows access without header
+        monkeypatch.setattr(settings, "ops_api_key", "")
+        assert client.get("/api/ops/kpis").status_code == 200
+
+        # 2. Non-empty ops_api_key -> enforces X-Ops-Key
+        monkeypatch.setattr(settings, "ops_api_key", "secret-ops-123")
+        assert client.get("/api/ops/kpis").status_code == 401
+        assert client.get("/api/ops/kpis", headers={"X-Ops-Key": "wrong"}).status_code == 401
+        with pytest.raises(HTTPException) as exc_info:
+            require_ops_auth(x_ops_key="wrong-\u00e9")
+        assert exc_info.value.status_code == 401
+        assert client.get("/api/ops/kpis", headers={"X-Ops-Key": "secret-ops-123"}).status_code == 200
+
+        # 3. Manual ops reply blocks forbidden promises with 400
+        bad = client.post(
+            "/api/ops/conversations/conv_api_1/reply",
+            json={"text": "We will give you 20% off and free delivery!", "agent_name": "Ops"},
+            headers={"X-Ops-Key": "secret-ops-123"},
+        )
+        assert bad.status_code == 400
+        assert bad.json()["detail"] == "Manual reply blocked: cannot promise refunds, discounts, or free delivery."
+
+        good = client.post(
+            "/api/ops/conversations/conv_api_1/reply",
+            json={"text": "Rider will arrive between 2 PM and 5 PM.", "agent_name": "Ops"},
+            headers={"X-Ops-Key": "secret-ops-123"},
+        )
+        assert good.status_code == 200
+
+        # 4. /api/eval/* remains unaffected by ops_api_key
+        writes = []
+        mock_tms = _mock_tms(writes)
+        monkeypatch.setattr(eval_routes, "get_tms_client", lambda *_a, **_kw: mock_tms)
+        monkeypatch.setattr(orchestrator, "get_tms_client", lambda *_a, **_kw: mock_tms)
+
+        ev_start = client.post("/api/eval/conversations", json={"awb": "DLV-REV-1", "tms_api_key": "k1"})
+        assert ev_start.status_code == 200
+        ev_cid = ev_start.json()["conversation_id"]
+        ev_msg = client.post(f"/api/eval/conversations/{ev_cid}/messages", json={"text": "STOP"})
+        assert ev_msg.status_code == 200
+        assert len(writes) == 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_tamil_anytime_regex_does_not_match_bare_when():
+    # "எப்போது" alone means "when?" and must NOT pick a random slot
+    res_when = _heuristic_fallback("எப்போது டெலிவரி?", "COLLECTING", "ta")
+    assert res_when.slots.slot is None
+
+    res_when_tmrw = _heuristic_fallback("நாளை எப்போது?", "COLLECTING", "ta")
+    assert res_when_tmrw.slots.day_offset == 1
+    assert res_when_tmrw.slots.slot is None
+
+    for phrase in ("எப்போது வேண்டுமானாலும்", "எப்போதும்", "எந்த நேரமும்"):
+        res_any = _heuristic_fallback(phrase, "COLLECTING", "ta")
+        assert res_any.intent == "reattempt"
+        assert res_any.slots.slot in ("morning", "afternoon", "evening")

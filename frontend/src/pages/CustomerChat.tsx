@@ -1,5 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
+
+interface ChatMessage {
+  id?: number | string;
+  sender: string;
+  text: string;
+  created_at?: string;
+}
 
 export default function CustomerChat() {
   const [reasonCode, setReasonCode] = useState('CUSTOMER_NOT_REACHABLE');
@@ -7,13 +14,52 @@ export default function CustomerChat() {
   const [awbInput, setAwbInput] = useState('');
   const [convId, setConvId] = useState<string | null>(null);
   const [awb, setAwb] = useState<string | null>(null);
-  const [messages, setMessages] = useState<Array<{ sender: string; text: string }>>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
 
+  const activeConvRef = useRef<string | null>(null);
+  const inFlightSendRef = useRef(0);
+  const syncVersionRef = useRef(0);
+
+  useEffect(() => {
+    if (!convId) return;
+    let cancelled = false;
+    let pollReqId = 0;
+
+    const pollMessages = async () => {
+      const currentPollId = ++pollReqId;
+      const syncSnapshot = syncVersionRef.current;
+      try {
+        const res = await api.getChatMessages(convId);
+        if (cancelled || currentPollId !== pollReqId) return;
+        if (syncVersionRef.current !== syncSnapshot || inFlightSendRef.current > 0) return;
+        if (Array.isArray(res.messages)) {
+          setMessages(
+            res.messages.map((m: any) => ({
+              id: m.id,
+              sender: m.sender,
+              text: m.text,
+              created_at: m.created_at,
+            }))
+          );
+        }
+      } catch {
+        // Ignore transient poll errors so existing chat stays visible
+      }
+    };
+
+    const intervalId = setInterval(pollMessages, 3000);
+    return () => {
+      cancelled = true;
+      clearInterval(intervalId);
+    };
+  }, [convId]);
+
   const handleStart = async () => {
-    setLoading(true);
+    setStarting(true);
     setError('');
     try {
       const res = await api.startChat({
@@ -21,32 +67,57 @@ export default function CustomerChat() {
         reason_code: reasonCode,
         language,
       });
+      syncVersionRef.current += 1;
+      activeConvRef.current = res.conversation_id;
       setConvId(res.conversation_id);
       setAwb(res.awb);
-      setMessages(res.messages.map((m: any) => ({ sender: 'bot', text: m.text })));
+      setMessages(res.messages.map((m: any, i: number) => ({ id: `init-${i}`, sender: 'bot', text: m.text })));
     } catch (e: any) {
       setError(e.message || 'Could not start chat');
     } finally {
-      setLoading(false);
+      setStarting(false);
     }
   };
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!input.trim() || !convId) return;
+    if (!input.trim() || !convId || sending) return;
+
+    const targetConvId = convId;
     const text = input.trim();
+    const tempId = `optimistic-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+    setError('');
     setInput('');
-    setMessages((prev) => [...prev, { sender: 'customer', text }]);
-    setLoading(true);
+    setMessages((prev) => [...prev, { id: tempId, sender: 'customer', text }]);
+    setSending(true);
+    inFlightSendRef.current += 1;
+    syncVersionRef.current += 1;
+
     try {
-      const res = await api.sendChatMessage(convId, text);
+      const res = await api.sendChatMessage(targetConvId, text);
+      if (activeConvRef.current !== targetConvId) return;
       if (res.messages?.length) {
-        setMessages((prev) => [...prev, ...res.messages.map((m: any) => ({ sender: 'bot', text: m.text }))]);
+        setMessages((prev) => [
+          ...prev,
+          ...res.messages.map((m: any, i: number) => ({
+            id: `bot-${Date.now()}-${i}`,
+            sender: 'bot',
+            text: m.text,
+          })),
+        ]);
       }
     } catch (e: any) {
-      setError(e.message);
+      if (activeConvRef.current !== targetConvId) return;
+      setMessages((prev) => prev.filter((m) => m.id !== tempId));
+      setInput((curr) => (curr === '' ? text : curr));
+      setError(e.message || 'Failed to send message');
     } finally {
-      setLoading(false);
+      inFlightSendRef.current = Math.max(0, inFlightSendRef.current - 1);
+      syncVersionRef.current += 1;
+      if (activeConvRef.current === targetConvId) {
+        setSending(false);
+      }
     }
   };
 
@@ -99,10 +170,10 @@ export default function CustomerChat() {
 
         <button
           onClick={handleStart}
-          disabled={loading}
+          disabled={starting}
           className="w-full py-2.5 rounded-lg bg-emerald-600 text-white font-semibold text-sm hover:bg-emerald-700 disabled:opacity-50"
         >
-          {loading ? 'Starting...' : 'Start WhatsApp Rescue Chat'}
+          {starting ? 'Starting...' : 'Start WhatsApp Rescue Chat'}
         </button>
 
         {error && <div className="text-xs text-rose-600 bg-rose-50 p-2 rounded">{error}</div>}
@@ -120,13 +191,22 @@ export default function CustomerChat() {
 
         <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#efeae2]">
           {messages.map((m, idx) => (
-            <div key={idx} className={`flex ${m.sender === 'customer' ? 'justify-end' : 'justify-start'}`}>
+            <div key={m.id ?? idx} className={`flex ${m.sender === 'customer' ? 'justify-end' : 'justify-start'}`}>
               <div
                 className={`max-w-[78%] rounded-xl px-3.5 py-2 text-sm shadow-sm ${
-                  m.sender === 'customer' ? 'bg-[#d9fdd3] text-slate-900' : 'bg-white text-slate-900'
+                  m.sender === 'customer'
+                    ? 'bg-[#d9fdd3] text-slate-900'
+                    : m.sender === 'human_ops'
+                    ? 'bg-purple-50 text-slate-900 border border-purple-200'
+                    : 'bg-white text-slate-900'
                 }`}
               >
-                {m.text}
+                {m.sender === 'human_ops' && (
+                  <div className="text-[10px] uppercase font-semibold text-purple-700 mb-0.5">
+                    Ops Agent
+                  </div>
+                )}
+                <div>{m.text}</div>
               </div>
             </div>
           ))}
@@ -136,13 +216,13 @@ export default function CustomerChat() {
           <input
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            disabled={!convId || loading}
+            disabled={!convId}
             placeholder={convId ? 'Type as customer (EN / Hinglish / हिन्दी / தமிழ்)...' : 'Start a chat first'}
             className="flex-1 bg-white border border-slate-300 rounded-full px-4 py-2 text-sm"
           />
           <button
             type="submit"
-            disabled={!convId || loading}
+            disabled={!convId || sending}
             className="px-5 py-2 rounded-full bg-[#075e54] text-white text-sm font-medium hover:bg-emerald-800 disabled:opacity-40"
           >
             Send
