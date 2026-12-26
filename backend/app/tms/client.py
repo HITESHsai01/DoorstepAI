@@ -197,3 +197,8 @@ def get_tms_client(api_key: Optional[str] = None) -> TmsClient:
     if key_hash not in _CLIENTS:
         _CLIENTS[key_hash] = TmsClient(api_key=key)
     return _CLIENTS[key_hash]
+
+
+def get_tms_client_by_hash(key_hash: str) -> Optional[TmsClient]:
+    """Looks up an active TmsClient registered for a specific tenant key hash."""
+    return _CLIENTS.get(key_hash)

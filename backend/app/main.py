@@ -1,6 +1,9 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from app.api.chat_routes import router as chat_router
+from app.api.eval_routes import router as eval_router
+from app.api.ops_routes import router as ops_router
 
 from app.api.eval_routes import router as eval_router
 from app.config import settings
@@ -30,7 +33,9 @@ app.add_middleware(
 )
 
 app.include_router(eval_router)
-
+app.include_router(eval_router)
+app.include_router(ops_router)
+app.include_router(chat_router)
 
 @app.get("/health")
 def health_check():

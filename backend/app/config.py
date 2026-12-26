@@ -2,6 +2,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     app_env: str = "development"
+    allow_unauthenticated_ops: bool = False
     database_url: str = "sqlite:///./doorstep.db"
     enable_eval_hooks: bool = True
 
@@ -10,6 +11,9 @@ class Settings(BaseSettings):
 
     gemini_api_key: str = ""
     groq_api_key: str = ""
+    ops_api_key: str = ""
+    chat_api_key: str = ""
+    chat_token_secret: str = ""
 
     reminder_delay_seconds: int = 900
 
