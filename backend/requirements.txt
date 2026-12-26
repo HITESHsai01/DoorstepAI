@@ -9,4 +9,5 @@ tzdata
 pytest
 pytest-asyncio
 psycopg2-binary
+psycopg[binary]
 python-multipart
