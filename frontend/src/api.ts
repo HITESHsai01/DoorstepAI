@@ -1,6 +1,6 @@
 import type { SynthesizedAudio } from './utils/speech';
 
-const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000';
+const API_BASE = import.meta.env.VITE_API_BASE ?? (import.meta.env.DEV ? 'http://127.0.0.1:8000' : '');
 const OPS_KEY_STORAGE = 'doorstep_ops_key';
 
 export interface VoiceTurnResponse {

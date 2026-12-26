@@ -1,6 +1,11 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
 from app.api.chat_routes import router as chat_router
 from app.api.eval_routes import router as eval_router
 from app.api.ops_routes import router as ops_router
@@ -36,6 +41,7 @@ app.include_router(ops_router)
 app.include_router(chat_router)
 app.include_router(voice_router)
 
+
 @app.get("/health")
 def health_check():
     return {
@@ -43,3 +49,66 @@ def health_check():
         "env": settings.app_env,
         "eval_hooks_enabled": settings.enable_eval_hooks,
     }
+
+
+FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+
+def _mount_frontend(target_app: FastAPI, dist_dir: Path) -> None:
+    if not dist_dir.is_dir():
+        return
+
+    dist_root = dist_dir.resolve()
+    assets_dir = dist_root / "assets"
+    if assets_dir.is_dir():
+        target_app.mount("/assets", StaticFiles(directory=assets_dir), name="frontend-assets")
+
+    @target_app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa(full_path: str):
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        if full_path:
+            candidate = (dist_root / full_path).resolve()
+            if candidate.is_relative_to(dist_root) and candidate.is_file():
+                return FileResponse(candidate)
+
+        index_file = dist_root / "index.html"
+        if index_file.is_file():
+            return FileResponse(index_file)
+        raise HTTPException(status_code=404, detail="Frontend bundle not found")
+
+
+_mount_frontend(app, FRONTEND_DIST)
+
+
+
+FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+
+def _mount_frontend(target_app: FastAPI, dist_dir: Path) -> None:
+    if not dist_dir.is_dir():
+        return
+
+    dist_root = dist_dir.resolve()
+    assets_dir = dist_root / "assets"
+    if assets_dir.is_dir():
+        target_app.mount("/assets", StaticFiles(directory=assets_dir), name="frontend-assets")
+
+    @target_app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa(full_path: str):
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        if full_path:
+            candidate = (dist_root / full_path).resolve()
+            if candidate.is_relative_to(dist_root) and candidate.is_file():
+                return FileResponse(candidate)
+
+        index_file = dist_root / "index.html"
+        if index_file.is_file():
+            return FileResponse(index_file)
+        raise HTTPException(status_code=404, detail="Frontend bundle not found")
+
+
+_mount_frontend(app, FRONTEND_DIST)

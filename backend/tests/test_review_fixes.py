@@ -725,3 +725,267 @@ def test_opt_out_persists_locally_even_when_tms_write_fails(monkeypatch):
     with pytest.raises(HTTPException) as voice_exc:
         ops_trigger_voice("DLV-FAIL-OPT", db)
     assert voice_exc.value.status_code == 403
+
+
+def test_explicit_weekday_overrides_stale_draft_and_blocks_slot_hallucination(monkeypatch):
+    from app.agent import llm as llm_mod
+
+    monkeypatch.setattr(dates_mod, "today_ist", lambda now=None: date(2026, 12, 26))  # Saturday
+
+    Session = _make_db_factory()
+    db = Session()
+    writes = []
+    client = _mock_tms(writes)
+
+    start = asyncio.run(start_conversation(db, awb="DLV-REV-1", tms_client=client))
+    conv_id = start["conversation_id"]
+
+    # 1. Mock LLM that wrongly guesses Tuesday 2026-12-29 AND hallucinates slot="morning"
+    #    when customer only said "im sry i will get it by coming monday"
+    async def hallucinating_llm(**_kwargs):
+        return LlmTurnOutput(
+            detected_language="en",
+            intent="reattempt",
+            slots=ExtractedSlots(date="2026-12-29", slot="morning"),
+        )
+
+    monkeypatch.setattr(orchestrator, "analyze_customer_turn", hallucinating_llm)
+    t1 = asyncio.run(
+        handle_customer_turn(
+            db,
+            conversation_id=conv_id,
+            text="im sry i will get it by coming monday",
+            tms_client=client,
+        )
+    )
+    msg1 = t1["messages"][0]["text"]
+    assert "Monday (2026-12-28)" in msg1
+    assert "which time slot works best" in msg1.lower()
+
+    conv = db.query(Conversation).filter_by(id=conv_id).first()
+    assert conv.state == "COLLECTING"
+    assert conv.draft_outcome_json == {"action": "reattempt", "date": "2026-12-28", "weekday": "Monday"}
+
+    # 2. Seed draft with 2026-12-29 + afternoon (simulating an earlier confirmation prompt)
+    #    and verify customer replying "i said monday" updates date to Monday 2026-12-28 in afternoon slot
+    conv.state = "AWAITING_CONFIRMATION"
+    conv.draft_outcome_json = {
+        "action": "reattempt",
+        "payload": {"date": "2026-12-29", "slot": "afternoon", "note": "Customer confirmed via chat"},
+    }
+    db.commit()
+
+    # Even if LLM gets confused (returns unclear / wrong date / hallucinated morning slot),
+    # deterministic weekday parser + draft slot preservation must resolve to Monday 2026-12-28 afternoon
+    async def confused_llm(**_kwargs):
+        return LlmTurnOutput(
+            detected_language="en",
+            intent="unclear",
+            slots=ExtractedSlots(date="2026-12-29", slot="morning"),
+        )
+
+    monkeypatch.setattr(orchestrator, "analyze_customer_turn", confused_llm)
+    t2 = asyncio.run(
+        handle_customer_turn(
+            db,
+            conversation_id=conv_id,
+            text="i said monday",
+            tms_client=client,
+        )
+    )
+    msg2 = t2["messages"][0]["text"]
+    assert "Monday, 2026-12-28" in msg2
+    assert "afternoon" in msg2.lower()
+
+    db.refresh(conv)
+    assert conv.state == "AWAITING_CONFIRMATION"
+    assert conv.draft_outcome_json["payload"]["date"] == "2026-12-28"
+    assert conv.draft_outcome_json["payload"]["slot"] == "afternoon"
+
+    # 3. Verify analyze_customer_turn injects live IST calendar and slot=null rule
+    captured = {}
+
+    async def fake_gemini(user_prompt: str) -> LlmTurnOutput:
+        captured["prompt"] = user_prompt
+        return LlmTurnOutput(detected_language="en", intent="unclear", slots=ExtractedSlots())
+
+    monkeypatch.delenv("EVAL_OFFLINE", raising=False)
+    monkeypatch.setattr(settings, "gemini_api_key", "fake-key")
+    monkeypatch.setattr(llm_mod, "_call_gemini", fake_gemini)
+    asyncio.run(
+        llm_mod.analyze_customer_turn(
+            sanitized_text="coming monday",
+            state="OUTREACH_SENT",
+            current_language="en",
+            brand="boAt",
+            tone="warm",
+            reason_code="CUSTOMER_NOT_REACHABLE",
+            draft_outcome=None,
+        )
+    )
+    assert "Today (IST): Saturday, 2026-12-26." in captured["prompt"]
+    assert "2=Mon 2026-12-28" in captured["prompt"]
+    assert '"slot": null' in llm_mod.SYSTEM_PROMPT
+
+
+def test_gemini_retry_logging_and_groq_json_validate_fallback(monkeypatch, capsys):
+    from app.agent import llm as llm_mod
+
+    # 1. Verify _extract_json_object strips ```json fences & prose while keeping string braces intact
+    fenced = (
+        'Sure! Here is JSON:\n```json\n'
+        '{"detected_language": "en", "intent": "reattempt", "slots": {}, "reply_text": "Note {ok}"}\n'
+        '```\nDone.'
+    )
+    assert (
+        llm_mod._extract_json_object(fenced)
+        == '{"detected_language": "en", "intent": "reattempt", "slots": {}, "reply_text": "Note {ok}"}'
+    )
+
+    # 2. Verify Gemini timeout=20.0, 1 retry (~0.5s) on ReadTimeout, full repr logging,
+    #    and Groq retry without response_format on 400 json_validate_failed
+    sleep_delays = []
+
+    async def fake_sleep(delay):
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(llm_mod.asyncio, "sleep", fake_sleep)
+    monkeypatch.delenv("EVAL_OFFLINE", raising=False)
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+    monkeypatch.setattr(settings, "gemini_api_key", "fake-gemini")
+    monkeypatch.setattr(settings, "groq_api_key", "fake-groq")
+
+    gemini_calls = []
+    groq_payloads = []
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            self.timeout = kwargs.get("timeout")
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            if "generativelanguage.googleapis.com" in url:
+                gemini_calls.append((self.timeout, url))
+                raise httpx.ReadTimeout("")
+            groq_payloads.append(json)
+            if len(groq_payloads) == 1:
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "Failed to validate JSON", "code": "json_validate_failed"}},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '```json\n{"detected_language": "en", "intent": "reattempt", "slots": {"day_offset": 2, "slot": "morning"}, "reply_text": "Confirmed?"}\n```'
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 25},
+                },
+            )
+
+    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", FakeAsyncClient)
+
+    res = asyncio.run(
+        llm_mod.analyze_customer_turn(
+            sanitized_text="monday morning",
+            state="OUTREACH_SENT",
+            current_language="en",
+            brand="boAt",
+            tone="warm",
+            reason_code="CUSTOMER_NOT_REACHABLE",
+            draft_outcome=None,
+        )
+    )
+    out = capsys.readouterr().out
+    assert "ReadTimeout: ReadTimeout('')" in out
+    assert len(gemini_calls) == 2
+    assert all(timeout == 20.0 for timeout, _ in gemini_calls)
+    assert sleep_delays == [0.5]
+
+    assert len(groq_payloads) == 2
+    assert groq_payloads[0]["model"] == "llama-3.3-70b-versatile"
+    assert groq_payloads[0]["max_tokens"] >= 512
+    assert groq_payloads[0]["temperature"] == 0.1
+    assert "Return only a valid JSON object" in groq_payloads[0]["messages"][0]["content"]
+    assert groq_payloads[0]["response_format"] == {"type": "json_object"}
+    assert "response_format" not in groq_payloads[1]
+    assert groq_payloads[1]["model"] == "llama-3.3-70b-versatile"
+
+    assert res.intent == "reattempt"
+    assert res.slots.day_offset == 2
+    assert res.slots.slot == "morning"
+
+    # 3. Verify Gemini 503 retries once and succeeds; when both Gemini & Groq fail, secondary Groq + tier-3 heuristic run
+    gemini_503_attempts = []
+    groq_fallback_models = []
+
+    class FakeRetryAndFallbackClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            if "generativelanguage.googleapis.com" in url:
+                gemini_503_attempts.append(url)
+                if len(gemini_503_attempts) == 1:
+                    return httpx.Response(503, text="Service Unavailable")
+                return httpx.Response(
+                    200,
+                    json={
+                        "candidates": [{"content": {"parts": [{"text": '{"detected_language": "en", "intent": "rto", "slots": {}, "reply_text": "Cancelled."}'}]}}],
+                        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+                    },
+                )
+            groq_fallback_models.append(json["model"])
+            return httpx.Response(429, text="rate limited")
+
+    sleep_delays.clear()
+    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", FakeRetryAndFallbackClient)
+    res_503 = asyncio.run(
+        llm_mod.analyze_customer_turn(
+            sanitized_text="cancel order",
+            state="OUTREACH_SENT",
+            current_language="en",
+            brand="boAt",
+            tone="warm",
+            reason_code="CUSTOMER_NOT_REACHABLE",
+            draft_outcome=None,
+        )
+    )
+    assert len(gemini_503_attempts) == 2
+    assert sleep_delays == [0.5]
+    assert res_503.intent == "rto"
+
+    async def fail_gemini(_prompt):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(llm_mod, "_call_gemini", fail_gemini)
+    res_tier3 = asyncio.run(
+        llm_mod.analyze_customer_turn(
+            sanitized_text="kal subah bhejo",
+            state="OUTREACH_SENT",
+            current_language="en",
+            brand="boAt",
+            tone="warm",
+            reason_code="CUSTOMER_NOT_REACHABLE",
+            draft_outcome=None,
+        )
+    )
+    assert groq_fallback_models == ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+    assert res_tier3.intent == "reattempt"
+    assert res_tier3.slots.day_offset == 1
+    assert res_tier3.slots.slot == "morning"

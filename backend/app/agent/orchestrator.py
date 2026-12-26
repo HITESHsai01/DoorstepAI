@@ -7,7 +7,7 @@ from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
-from app.agent.dates import resolve_reattempt_date
+from app.agent.dates import extract_explicit_weekday, resolve_reattempt_date
 from app.agent.llm import analyze_customer_turn
 from app.agent.safety import (
     OptOutBlockedError,
@@ -74,6 +74,17 @@ def _confirm_prompt(lang: str, action: str, details: str) -> str:
         "ta": f"தயவுசெய்து உறுதிப்படுத்தவும்: {details}? (உறுதிப்படுத்த ஆம் என பதிலளிக்கவும்)",
     }
     return templates.get(lang, templates["en"])
+
+
+def _text_mentions_slot(text: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(morning|subah|afternoon|dopahar|noon|evening|sham|shaam|night|anytime|any\s*time|any\s*slot|whenever|kabhi\s*bhi)\b"
+            r"|\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b"
+            r"|सुबह|दोपहर|शाम|कभी\s*भी|காலை|மதியம்|மாலை|எப்போது\s*வேண்டுமானாலும்|எப்போதும்|எந்த\s*நேரமும்",
+            text.lower(),
+        )
+    )
 
 
 def _has_executable_draft(draft: Any) -> bool:
@@ -309,13 +320,18 @@ async def handle_customer_turn(
             return {"messages": []}
 
         draft = dict(conv.draft_outcome_json or {})
-        if draft.get("action") == "reattempt" and llm_res.intent in ("off_topic", "unclear"):
-            if llm_res.slots.slot or re.search(
+        explicit_weekday = extract_explicit_weekday(text)
+        flexible_slot = bool(
+            re.search(
                 r"\b(anytime|any\s*time|any\s*slot|whenever|kabhi\s*bhi)\b|कभी\s*भी|எப்போது\s*வேண்டுமானாலும்|எப்போதும்|எந்த\s*நேரமும்",
                 text.lower(),
-            ):
+            )
+        )
+        if draft.get("action") == "reattempt" and llm_res.intent in ("off_topic", "unclear"):
+            if llm_res.slots.slot or explicit_weekday or flexible_slot:
                 llm_res.intent = "reattempt"
-                llm_res.slots.slot = llm_res.slots.slot or random.choice(("morning", "afternoon", "evening"))
+                if not llm_res.slots.slot and not explicit_weekday and flexible_slot:
+                    llm_res.slots.slot = random.choice(("morning", "afternoon", "evening"))
 
         conv.language = llm_res.detected_language
         conv.token_in += llm_res.token_in
@@ -365,12 +381,15 @@ async def handle_customer_turn(
             return await _commit_confirmed_action(db, conv, shipment, vault_map, tms_client)
 
         if conv.state == "AWAITING_CONFIRMATION" and llm_res.intent == "reject":
-            conv.state = "COLLECTING"
-            conv.draft_outcome_json = None
-            db.commit()
-            reply = llm_res.reply_text or "No problem! Please share the updated delivery details you prefer."
-            sent = _save_bot_message(db, conv, shipment, reply, vault_map)
-            return {"messages": [{"text": sent}]}
+            if explicit_weekday is not None and draft.get("action") == "reattempt":
+                llm_res.intent = "reattempt"
+            else:
+                conv.state = "COLLECTING"
+                conv.draft_outcome_json = None
+                db.commit()
+                reply = llm_res.reply_text or "No problem! Please share the updated delivery details you prefer."
+                sent = _save_bot_message(db, conv, shipment, reply, vault_map)
+                return {"messages": [{"text": sent}]}
 
         if llm_res.intent == "confirm":
             reply = SAFE_REDIRECT_REPLIES.get(conv.language, SAFE_REDIRECT_REPLIES["en"])
@@ -382,16 +401,22 @@ async def handle_customer_turn(
         conv.state = "COLLECTING"
 
         if llm_res.intent == "reattempt":
-            requested_date = (
-                llm_res.slots.date
-                if (llm_res.slots.date is not None or llm_res.slots.day_offset is not None)
-                else (draft.get("date") or (draft.get("payload") or {}).get("date"))
-            )
-            date_info = resolve_reattempt_date(
-                day_offset=llm_res.slots.day_offset,
-                requested_date=requested_date,
-            )
-            slot = llm_res.slots.slot or draft.get("slot")
+            if explicit_weekday is not None:
+                date_info = explicit_weekday
+            else:
+                requested_date = (
+                    llm_res.slots.date
+                    if (llm_res.slots.date is not None or llm_res.slots.day_offset is not None)
+                    else (draft.get("date") or (draft.get("payload") or {}).get("date"))
+                )
+                date_info = resolve_reattempt_date(
+                    day_offset=llm_res.slots.day_offset,
+                    requested_date=requested_date,
+                )
+
+            draft_slot = draft.get("slot") or (draft.get("payload") or {}).get("slot")
+            mentioned_slot = llm_res.slots.slot if _text_mentions_slot(text) else None
+            slot = mentioned_slot or draft_slot
 
             if not date_info["valid"]:
                 if date_info["reason"] == "sunday_not_allowed" and slot and date_info["suggested_date"]:

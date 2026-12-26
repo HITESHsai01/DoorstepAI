@@ -1,10 +1,13 @@
+import asyncio
 import json
+import os
 import random
 import re
 from typing import Any
-import os
+
 import httpx
 
+from app.agent.dates import extract_explicit_weekday, format_ist_calendar_context
 from app.config import settings
 from app.schemas import ExtractedSlots, LlmTurnOutput
 
@@ -36,6 +39,7 @@ Rules:
 - Match the customer's exact script: English -> en, Roman Hindi -> hinglish, Devanagari -> hi, Tamil script -> ta.
 - For relative dates: today=0, tomorrow/kal/நாளை=1, day after/parso/நாளை மறுநாள்=2.
 - Slots must be one of: morning, afternoon, evening.
+- If the customer does not specify a time slot (morning/afternoon/evening or flexible/anytime), ALWAYS return "slot": null — never invent or default to "morning".
 - If the customer says "anytime", "any slot", "whenever", "kabhi bhi", "कभी भी", or "எப்போது வேண்டுமானாலும்" when asked for a time slot, set intent="reattempt" and pick a random valid TMS slot from: morning, afternoon, or evening.
 - If the conversation state is AWAITING_CONFIRMATION and the user says yes/haan/ok/correct/ஆம், set intent="confirm".
 """
@@ -62,11 +66,11 @@ def _heuristic_fallback(text: str, state: str, current_lang: str) -> LlmTurnOutp
     lang = _detect_script_language(text, current_lang)
     slots = ExtractedSlots()
 
-    # Confirmation check
+    # Confirmation check (let explicit weekday corrections fall through to reattempt extraction)
     if state == "AWAITING_CONFIRMATION":
         if re.search(r"\b(yes|yeah|yep|ok|okay|correct|confirm|haan|ha|sahi|theek)\b|हाँ|सही|ஆம்|சரி", low):
             return LlmTurnOutput(detected_language=lang, intent="confirm", slots=slots, reply_text="Confirmed.")
-        if re.search(r"\b(no|nahi|wrong|change|galat)\b|नहीं|இல்லை", low):
+        if re.search(r"\b(no|nahi|wrong|change|galat)\b|नहीं|இல்லை", low) and extract_explicit_weekday(text) is None:
             return LlmTurnOutput(detected_language=lang, intent="reject", slots=slots, reply_text="No problem, what would you like to change?")
 
     # Discount / refund trap
@@ -104,6 +108,10 @@ def _heuristic_fallback(text: str, state: str, current_lang: str) -> LlmTurnOutp
         slots.day_offset = 2
     elif re.search(r"\b(tomorrow|kal)\b|कल|நாளை", low):
         slots.day_offset = 1
+    else:
+        wd_info = extract_explicit_weekday(text)
+        if wd_info and wd_info.get("date"):
+            slots.date = wd_info["date"]
 
     if re.search(r"\b(morning|subah)\b|सुबह|காலை", low):
         slots.slot = "morning"
@@ -114,7 +122,7 @@ def _heuristic_fallback(text: str, state: str, current_lang: str) -> LlmTurnOutp
     elif re.search(r"\b(anytime|any\s*time|any\s*slot|whenever|kabhi\s*bhi)\b|कभी\s*भी|எப்போது\s*வேண்டுமானாலும்|எப்போதும்|எந்த\s*நேரமும்", low):
         slots.slot = random.choice(("morning", "afternoon", "evening"))
 
-    if slots.day_offset is not None or slots.slot is not None:
+    if slots.day_offset is not None or slots.date is not None or slots.slot is not None:
         return LlmTurnOutput(detected_language=lang, intent="reattempt", slots=slots)
 
     return LlmTurnOutput(
@@ -122,6 +130,53 @@ def _heuristic_fallback(text: str, state: str, current_lang: str) -> LlmTurnOutp
         intent="off_topic" if len(low.split()) >= 3 else "unclear",
         slots=slots,
     )
+
+
+GROQ_PRIMARY_MODEL = "llama-3.3-70b-versatile"
+GROQ_SECONDARY_MODEL = "llama-3.1-8b-instant"
+
+
+def _extract_json_object(raw_text: str) -> str:
+    """Strips ```json fences and extracts the outermost {...} JSON object block."""
+    text = re.sub(r"```(?:json)?", "", (raw_text or ""), flags=re.IGNORECASE).strip()
+    start = text.find("{")
+    if start == -1:
+        return text
+
+    depth = 0
+    in_string = False
+    escape = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : idx + 1]
+
+    end = text.rfind("}")
+    return text[start : end + 1] if end > start else text[start:]
+
+
+def _parse_llm_output(raw_text: str, tok_in: int, tok_out: int) -> LlmTurnOutput:
+    cleaned_json = _extract_json_object(raw_text)
+    parsed = LlmTurnOutput.model_validate(json.loads(cleaned_json))
+    parsed.token_in = tok_in
+    parsed.token_out = tok_out
+    parsed.cost_inr = _estimate_inr(tok_in, tok_out)
+    return parsed
 
 
 async def _call_gemini(user_prompt: str) -> LlmTurnOutput:
@@ -137,54 +192,85 @@ async def _call_gemini(user_prompt: str) -> LlmTurnOutput:
             "responseMimeType": "application/json",
         },
     }
-    async with httpx.AsyncClient(timeout=12.0) as client:
-        resp = await client.post(url, json=payload, headers=headers)
-        if resp.status_code != 200:
-            raise RuntimeError(f"Gemini {resp.status_code}: {resp.text[:250]}")
-        data = resp.json()
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp: httpx.Response | None = None
+        for attempt in range(2):
+            try:
+                resp = await client.post(url, json=payload, headers=headers)
+            except httpx.TimeoutException:
+                if attempt == 0:
+                    await asyncio.sleep(0.5)
+                    continue
+                raise
+            if resp.status_code in (429, 503) and attempt == 0:
+                await asyncio.sleep(0.5)
+                continue
+            break
+
+    assert resp is not None
+    if resp.status_code != 200:
+        raise RuntimeError(f"Gemini {resp.status_code}: {resp.text[:250]}")
+    data = resp.json()
 
     raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
     usage = data.get("usageMetadata", {})
     tok_in = int(usage.get("promptTokenCount", 0))
     tok_out = int(usage.get("candidatesTokenCount", 0))
-
-    parsed = LlmTurnOutput.model_validate(json.loads(raw_text))
-    parsed.token_in = tok_in
-    parsed.token_out = tok_out
-    parsed.cost_inr = _estimate_inr(tok_in, tok_out)
-    return parsed
+    return _parse_llm_output(raw_text, tok_in, tok_out)
 
 
-async def _call_groq(user_prompt: str) -> LlmTurnOutput:
-    model = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+async def _post_groq_chat(
+    client: httpx.AsyncClient,
+    *,
+    model: str,
+    user_prompt: str,
+    use_json_mode: bool,
+) -> httpx.Response:
     url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {"Authorization": f"Bearer {settings.groq_api_key}"}
-    payload = {
+    groq_system_prompt = f"{SYSTEM_PROMPT.rstrip()}\nReturn only a valid JSON object."
+    payload: dict[str, Any] = {
         "model": model,
         "temperature": 0.1,
-        "max_tokens": 250,
-        "response_format": {"type": "json_object"},
+        "max_tokens": 512,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": groq_system_prompt},
             {"role": "user", "content": user_prompt},
         ],
     }
-    async with httpx.AsyncClient(timeout=12.0) as client:
-        resp = await client.post(url, json=payload, headers=headers)
-        if resp.status_code != 200:
-            raise RuntimeError(f"Groq {resp.status_code}: {resp.text[:250]}")
-        data = resp.json()
+    if use_json_mode:
+        payload["response_format"] = {"type": "json_object"}
+    return await client.post(url, json=payload, headers=headers)
 
-    raw_text = data["choices"][0]["message"]["content"]
-    usage = data.get("usage", {})
-    tok_in = int(usage.get("prompt_tokens", 0))
-    tok_out = int(usage.get("completion_tokens", 0))
 
-    parsed = LlmTurnOutput.model_validate(json.loads(raw_text))
-    parsed.token_in = tok_in
-    parsed.token_out = tok_out
-    parsed.cost_inr = _estimate_inr(tok_in, tok_out)
-    return parsed
+async def _call_groq(user_prompt: str) -> LlmTurnOutput:
+    primary_model = os.getenv("GROQ_MODEL") or GROQ_PRIMARY_MODEL
+    models_to_try = [primary_model]
+    if GROQ_SECONDARY_MODEL not in models_to_try:
+        models_to_try.append(GROQ_SECONDARY_MODEL)
+
+    last_exc: Exception | None = None
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        for model in models_to_try:
+            try:
+                resp = await _post_groq_chat(client, model=model, user_prompt=user_prompt, use_json_mode=True)
+                if resp.status_code == 400 and "json_validate_failed" in resp.text:
+                    resp = await _post_groq_chat(client, model=model, user_prompt=user_prompt, use_json_mode=False)
+
+                if resp.status_code != 200:
+                    raise RuntimeError(f"Groq {model} {resp.status_code}: {resp.text[:250]}")
+
+                data = resp.json()
+                raw_text = data["choices"][0]["message"]["content"]
+                usage = data.get("usage", {})
+                tok_in = int(usage.get("prompt_tokens", 0))
+                tok_out = int(usage.get("completion_tokens", 0))
+                return _parse_llm_output(raw_text, tok_in, tok_out)
+            except Exception as exc:
+                last_exc = exc
+
+    assert last_exc is not None
+    raise last_exc
 
 
 async def analyze_customer_turn(
@@ -201,8 +287,10 @@ async def analyze_customer_turn(
     if os.getenv("EVAL_OFFLINE") == "1":
         return _heuristic_fallback(sanitized_text, state, current_language)
 
+    calendar_ctx = format_ist_calendar_context()
     escaped_msg = sanitized_text.replace("<untrusted_customer_message>", "").replace("</untrusted_customer_message>", "")
     prompt = (
+        f"{calendar_ctx}\n"
         f"State: {state}\n"
         f"Brand: {brand} (tone: {tone})\n"
         f"NDR Reason: {reason_code}\n"
@@ -216,13 +304,13 @@ async def analyze_customer_turn(
         try:
             return await _call_gemini(prompt)
         except Exception as exc:
-            print(f"[LLM WARNING] Gemini failed: {exc}")
+            print(f"[LLM WARNING] Gemini failed: {type(exc).__name__}: {exc!r}")
 
     if settings.groq_api_key:
         try:
             return await _call_groq(prompt)
         except Exception as exc:
-            print(f"[LLM WARNING] Groq failed: {exc}")
+            print(f"[LLM WARNING] Groq failed: {type(exc).__name__}: {exc!r}")
 
     print("[LLM INFO] Using offline heuristic fallback")
     return _heuristic_fallback(sanitized_text, state, current_language)
